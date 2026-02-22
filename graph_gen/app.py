@@ -108,7 +108,7 @@ def main() -> None:
     last_mouse = (0, 0)
     chunk_cache: Dict[Tuple[int, int], ChunkData] = {}
     chunk_surface_cache: Dict[Tuple[int, int, int], Tuple[pygame.Surface, int]] = {}
-    circle_level = 100
+    circle_level = 35
     staged_circle_level = circle_level
     current_surface_zoom_key = 0
     surface_zoom = zoom

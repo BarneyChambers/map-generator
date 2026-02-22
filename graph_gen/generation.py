@@ -209,9 +209,25 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
         ),
     )
 
+    side_boundary: Dict[str, List[int]] = {"W": [], "E": [], "N": [], "S": []}
     boundary_indices: List[int] = []
-    for point in get_chunk_boundary_points(global_seed, cx, cy):
-        boundary_indices.append(ensure_node(nodes, node_lookup, point))
+
+    for t in boundary_anchors(global_seed, "v", cx, cy):
+        idx = ensure_node(nodes, node_lookup, (x0, y0 + t * CHUNK_SIZE))
+        side_boundary["W"].append(idx)
+        boundary_indices.append(idx)
+    for t in boundary_anchors(global_seed, "v", cx + 1, cy):
+        idx = ensure_node(nodes, node_lookup, (x1, y0 + t * CHUNK_SIZE))
+        side_boundary["E"].append(idx)
+        boundary_indices.append(idx)
+    for t in boundary_anchors(global_seed, "h", cy, cx):
+        idx = ensure_node(nodes, node_lookup, (x0 + t * CHUNK_SIZE, y0))
+        side_boundary["N"].append(idx)
+        boundary_indices.append(idx)
+    for t in boundary_anchors(global_seed, "h", cy + 1, cx):
+        idx = ensure_node(nodes, node_lookup, (x0 + t * CHUNK_SIZE, y1))
+        side_boundary["S"].append(idx)
+        boundary_indices.append(idx)
 
     # Major roads as corridor backbones (not center-fan spokes).
     major_nodes: List[int] = [center_idx]
@@ -338,6 +354,73 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
         if add_edge(highway_edges, highway_edge_set, b_idx, target):
             degree_now[b_idx] = 1
             degree_now[target] = degree_now.get(target, 0) + 1
+
+    def pick_side_anchor(side: str) -> int:
+        anchors = side_boundary[side]
+        if not anchors:
+            return center_idx
+        if side == "W":
+            pick_seed = stable_mix(global_seed, 943, 1, cx, cy)
+        elif side == "E":
+            pick_seed = stable_mix(global_seed, 943, 1, cx + 1, cy)
+        elif side == "N":
+            pick_seed = stable_mix(global_seed, 943, 2, cy, cx)
+        else:
+            pick_seed = stable_mix(global_seed, 943, 2, cy + 1, cx)
+        return anchors[pick_seed % len(anchors)]
+
+    def promote_motorway(a: int, b: int) -> None:
+        edge = (a, b) if a < b else (b, a)
+        if edge in highway_edge_set or add_edge(highway_edges, highway_edge_set, a, b):
+            motorway_edge_set.add(edge)
+
+    def connect_motorway_through(side_a: str, side_b: str, lane_id: int) -> None:
+        a = pick_side_anchor(side_a)
+        b = pick_side_anchor(side_b)
+        ax, ay = nodes[a]
+        bx, by = nodes[b]
+        dx = bx - ax
+        dy = by - ay
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-6:
+            return
+        nx, ny = -dy / seg_len, dx / seg_len
+        curve_rng = random.Random(stable_mix(global_seed, 944 + lane_id, cx, cy))
+        bend = curve_rng.uniform(-CHUNK_SIZE * 0.08, CHUNK_SIZE * 0.08)
+
+        m1 = ensure_node(
+            nodes,
+            node_lookup,
+            (
+                clamp(ax + dx * 0.34 + nx * bend, x0 + 24.0, x1 - 24.0),
+                clamp(ay + dy * 0.34 + ny * bend, y0 + 24.0, y1 - 24.0),
+            ),
+        )
+        m2 = ensure_node(
+            nodes,
+            node_lookup,
+            (
+                clamp(ax + dx * 0.66 - nx * bend * 0.8, x0 + 24.0, x1 - 24.0),
+                clamp(ay + dy * 0.66 - ny * bend * 0.8, y0 + 24.0, y1 - 24.0),
+            ),
+        )
+        promote_motorway(a, m1)
+        promote_motorway(m1, m2)
+        promote_motorway(m2, b)
+
+    # Hard continuity invariant: each chunk has a deterministic motorway that
+    # enters and exits on opposite boundaries, producing through-corridors.
+    primary_axis = stable_mix(global_seed, 942, cx // 4, cy // 4) % 2
+    if primary_axis == 0:
+        connect_motorway_through("W", "E", 1)
+        secondary_sides = ("N", "S")
+    else:
+        connect_motorway_through("N", "S", 1)
+        secondary_sides = ("W", "E")
+
+    # Optional secondary corridor to avoid overly parallel mega-roads.
+    if (stable_mix(global_seed, 946, cx, cy) % 100) < 38:
+        connect_motorway_through(secondary_sides[0], secondary_sides[1], 2)
 
     grid_weight, spacing, organic_curvature = sample_district_profile(global_seed, cx, cy)
     organic_weight = 1.0 - grid_weight

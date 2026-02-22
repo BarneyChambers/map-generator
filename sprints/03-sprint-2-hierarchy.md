@@ -12,7 +12,12 @@
   - residential
 - Add class-specific generation constraints (spacing, curvature, crossing).
 - Update rendering widths/colors/casing by road class.
+- Add deterministic class coverage targets per chunk/macro-region:
+  - motorway minimum corridor presence
+  - arterial continuity score
+  - collector-to-residential ratio bounds
 
 ## Acceptance Criteria
 - Visual hierarchy is readable at normal zoom.
 - Connectivity remains robust across chunks.
+- Class distribution stays within target bands across visible chunks.
