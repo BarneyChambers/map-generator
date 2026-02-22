@@ -14,6 +14,8 @@ def chunk_fingerprint(
     local_density: int,
     motorway_strength: int,
     constraint_strength: int,
+    river_rarity: int,
+    river_complexity: int,
     cx: int,
     cy: int,
 ) -> str:
@@ -25,6 +27,8 @@ def chunk_fingerprint(
         local_density,
         motorway_strength,
         constraint_strength,
+        river_rarity,
+        river_complexity,
     )
     payload = {
         "nodes": [[round(x, 4), round(y, 4)] for x, y in nodes],
@@ -47,6 +51,8 @@ def build_snapshot(
     local_density: int,
     motorway_strength: int,
     constraint_strength: int,
+    river_rarity: int,
+    river_complexity: int,
     radius: int,
 ) -> Dict[str, str]:
     out: Dict[str, str] = {}
@@ -57,6 +63,8 @@ def build_snapshot(
             local_density,
             motorway_strength,
             constraint_strength,
+            river_rarity,
+            river_complexity,
             cx,
             cy,
         )
@@ -70,15 +78,21 @@ def main() -> None:
     parser.add_argument("--density", type=int, default=100)
     parser.add_argument("--motorway", type=int, default=100)
     parser.add_argument("--constraint", type=int, default=100)
+    parser.add_argument("--rivers", type=int, default=45)
+    parser.add_argument("--river-complexity", type=int, default=45)
     parser.add_argument("--radius", type=int, default=2)
     parser.add_argument("--write", type=str, default="")
     parser.add_argument("--compare", type=str, default="")
     args = parser.parse_args()
 
-    snapshot = build_snapshot(args.seed, args.circle, args.density, args.motorway, args.constraint, args.radius)
+    snapshot = build_snapshot(
+        args.seed, args.circle, args.density, args.motorway, args.constraint, args.rivers, args.river_complexity, args.radius
+    )
 
     # Self-consistency check in-process for quick regression confidence.
-    snapshot_repeat = build_snapshot(args.seed, args.circle, args.density, args.motorway, args.constraint, args.radius)
+    snapshot_repeat = build_snapshot(
+        args.seed, args.circle, args.density, args.motorway, args.constraint, args.rivers, args.river_complexity, args.radius
+    )
     if snapshot != snapshot_repeat:
         raise SystemExit("Determinism check failed: snapshot mismatch between repeated runs.")
 

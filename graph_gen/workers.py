@@ -18,6 +18,8 @@ def _generate_chunk_task(
     local_density: int,
     motorway_strength: int,
     constraint_strength: int,
+    river_rarity: int,
+    river_complexity: int,
     cx: int,
     cy: int,
 ) -> Tuple[int, int, int, object, float]:
@@ -30,6 +32,8 @@ def _generate_chunk_task(
         local_density,
         motorway_strength,
         constraint_strength,
+        river_rarity,
+        river_complexity,
     )
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     return version, cx, cy, chunk_data, elapsed_ms
@@ -66,6 +70,8 @@ class ChunkWorkerPool:
         local_density: int,
         motorway_strength: int,
         constraint_strength: int,
+        river_rarity: int,
+        river_complexity: int,
         coord: ChunkCoord,
     ) -> bool:
         key: JobKey = (version, coord[0], coord[1])
@@ -81,6 +87,8 @@ class ChunkWorkerPool:
             local_density,
             motorway_strength,
             constraint_strength,
+            river_rarity,
+            river_complexity,
             coord[0],
             coord[1],
         )

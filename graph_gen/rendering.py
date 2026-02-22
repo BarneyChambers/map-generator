@@ -1,3 +1,4 @@
+import math
 from typing import Dict, List, Tuple
 
 import pygame
@@ -13,7 +14,7 @@ from .config import (
     ChunkData,
     RoadClass,
 )
-from .generation import river_centerline_y, river_half_width
+from .generation import get_water_features, water_channel_width_at_progress
 from .geometry import clamp, world_to_screen
 
 # Class-aware visual style for Sprint 2 hierarchy rendering.
@@ -107,22 +108,77 @@ def should_draw_local_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoo
 def draw_land_overlay(
     screen: pygame.Surface,
     global_seed: int,
+    river_rarity: int,
+    river_complexity: int,
     zoom: float,
     offset_x: float,
     offset_y: float,
 ) -> None:
     overlay = pygame.Surface((WIDTH, HEIGHT - UI_HEIGHT), pygame.SRCALPHA)
-    points: List[Tuple[float, float]] = []
-    step = 80
-    for sx in range(-step, WIDTH + step + 1, step):
-        world_x = (sx - offset_x) / zoom
-        world_y = river_centerline_y(global_seed, world_x)
-        sy = world_y * zoom + offset_y - UI_HEIGHT
-        points.append((sx, sy))
-    if len(points) >= 2:
-        width = max(18, int(river_half_width(global_seed) * zoom * 2.0))
-        pygame.draw.lines(overlay, (68, 112, 170, 120), False, points, width)
-        pygame.draw.lines(overlay, (110, 162, 215, 120), False, points, max(2, int(width * 0.5)))
+    channels = get_water_features(global_seed, river_rarity, river_complexity)
+    point_step = 1
+    if zoom < 0.55:
+        point_step = 2
+    if zoom < 0.36:
+        point_step = 3
+    if zoom < 0.24:
+        point_step = 4
+    for ch_idx, (points, half_w, kind) in enumerate(channels):
+        if len(points) < 2:
+            continue
+        step = point_step + (1 if (kind == 2 and zoom < 0.5) else 0)
+        sampled = points[::step]
+        if sampled[-1] != points[-1]:
+            sampled.append(points[-1])
+        if len(sampled) < 2:
+            continue
+        screen_points: List[Tuple[float, float]] = []
+        min_x = float("inf")
+        max_x = float("-inf")
+        min_y = float("inf")
+        max_y = float("-inf")
+        for xw, yw in sampled:
+            sx = xw * zoom + offset_x
+            sy = yw * zoom + offset_y - UI_HEIGHT
+            screen_points.append((sx, sy))
+            if sx < min_x:
+                min_x = sx
+            if sx > max_x:
+                max_x = sx
+            if sy < min_y:
+                min_y = sy
+            if sy > max_y:
+                max_y = sy
+        if max_x < -40 or min_x > WIDTH + 40 or max_y < -40 or min_y > (HEIGHT - UI_HEIGHT) + 40:
+            continue
+
+        alpha_outer = 106 if kind == 0 else (88 if kind == 1 else 74)
+        alpha_inner = 86 if kind == 0 else (70 if kind == 1 else 58)
+        base_mul = 1.0 if kind == 0 else (0.72 if kind == 1 else 0.52)
+        seg_count = len(screen_points) - 1
+        for i in range(seg_count):
+            tmid = (i + 0.5) / max(1, seg_count)
+            local_half_w = water_channel_width_at_progress(
+                global_seed,
+                river_complexity,
+                ch_idx,
+                kind,
+                tmid,
+                half_w,
+            )
+            width_outer = max(2, int(local_half_w * zoom * 2.0 * base_mul))
+            width_inner = max(1, int(width_outer * 0.56))
+            p1 = screen_points[i]
+            p2 = screen_points[i + 1]
+            if (
+                max(p1[0], p2[0]) < -24
+                or min(p1[0], p2[0]) > WIDTH + 24
+                or max(p1[1], p2[1]) < -24
+                or min(p1[1], p2[1]) > (HEIGHT - UI_HEIGHT) + 24
+            ):
+                continue
+            pygame.draw.line(overlay, (72, 122, 178, alpha_outer), p1, p2, width_outer)
+            pygame.draw.line(overlay, (118, 170, 220, alpha_inner), p1, p2, width_inner)
     screen.blit(overlay, (0, UI_HEIGHT))
 
 

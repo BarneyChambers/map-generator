@@ -87,18 +87,22 @@ def main() -> None:
     input_rect = pygame.Rect(210, 20, 180, 40)
     apply_rect = pygame.Rect(405, 20, 120, 40)
 
-    slider_panel_rect = pygame.Rect(16, UI_HEIGHT + 10, 300, 238)
+    slider_panel_rect = pygame.Rect(16, UI_HEIGHT + 10, 300, 338)
     slider_rects: Dict[str, pygame.Rect] = {
         "circles": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 50, 250, 6),
         "density": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 100, 250, 6),
         "motorway": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 150, 250, 6),
         "constraint": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 200, 250, 6),
+        "rivers": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 250, 250, 6),
+        "river_complexity": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 300, 250, 6),
     }
     slider_labels = {
         "circles": "Circles",
         "density": "Density",
         "motorway": "Motorway",
         "constraint": "Constraint",
+        "rivers": "Rivers",
+        "river_complexity": "River Complexity",
     }
 
     current_seed = 1
@@ -111,7 +115,14 @@ def main() -> None:
     active_slider_key: Optional[str] = None
     last_mouse = (0, 0)
 
-    slider_values: Dict[str, int] = {"circles": 35, "density": 100, "motorway": 100, "constraint": 100}
+    slider_values: Dict[str, int] = {
+        "circles": 35,
+        "density": 100,
+        "motorway": 100,
+        "constraint": 100,
+        "rivers": 45,
+        "river_complexity": 45,
+    }
     staged_slider_values = dict(slider_values)
 
     chunk_cache: Dict[Tuple[int, int], ChunkData] = {}
@@ -145,6 +156,8 @@ def main() -> None:
             slider_values["density"],
             slider_values["motorway"],
             slider_values["constraint"],
+            slider_values["rivers"],
+            slider_values["river_complexity"],
         )
         chunk_cache[(cx, cy)] = chunk_data
         chunk_surface_cache[(cx, cy, current_surface_zoom_key)] = build_chunk_surface(chunk_data, (cx, cy), zoom)
@@ -312,6 +325,8 @@ def main() -> None:
                 slider_values["density"],
                 slider_values["motorway"],
                 slider_values["constraint"],
+                slider_values["rivers"],
+                slider_values["river_complexity"],
                 coord,
             ):
                 submitted += 1
@@ -340,7 +355,15 @@ def main() -> None:
 
         screen.fill(BLACK)
         screen.fill(MAP_BG)
-        draw_land_overlay(screen, current_seed, zoom, offset_x, offset_y)
+        draw_land_overlay(
+            screen,
+            current_seed,
+            slider_values["rivers"],
+            slider_values["river_complexity"],
+            zoom,
+            offset_x,
+            offset_y,
+        )
         draw_graph(
             screen,
             chunk_cache,
@@ -364,6 +387,10 @@ def main() -> None:
         hud_hint = font.render("Drag to pan | Mouse wheel to zoom", True, (40, 44, 50))
         screen.blit(hud_seed, (540, 26))
         screen.blit(hud_hint, (760, 10))
+        mx, my = pygame.mouse.get_pos()
+        coord_world = screen_to_world(mx, max(my, UI_HEIGHT + 1), zoom, offset_x, offset_y)
+        coord_label = small_font.render(f"x:{coord_world[0]:.0f} y:{coord_world[1]:.0f}", True, (40, 44, 50))
+        screen.blit(coord_label, (12, HEIGHT - 24))
 
         if show_perf_hud:
             avg_ms = sum(gen_latencies_ms) / len(gen_latencies_ms) if gen_latencies_ms else 0.0
