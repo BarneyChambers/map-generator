@@ -262,6 +262,7 @@ def draw_slider(
     screen: pygame.Surface,
     font: pygame.font.Font,
     rect: pygame.Rect,
+    label: str,
     value: int,
     is_dragging: bool,
 ) -> pygame.Rect:
@@ -271,8 +272,8 @@ def draw_slider(
     handle.center = (handle_x, rect.centery)
     pygame.draw.rect(screen, BUTTON_HOVER if is_dragging else BUTTON_BG, handle, border_radius=6)
     pygame.draw.rect(screen, WHITE, handle, width=2, border_radius=6)
-    label = font.render(f"Circles:{value}%", True, WHITE)
-    screen.blit(label, (rect.left, rect.top - 30))
+    label_surface = font.render(f"{label}:{value}%", True, WHITE)
+    screen.blit(label_surface, (rect.left, rect.top - 30))
     return handle
 
 

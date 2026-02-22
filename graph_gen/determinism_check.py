@@ -8,8 +8,8 @@ from typing import Dict, Iterable, List, Tuple
 from .generation import build_chunk_graph
 
 
-def chunk_fingerprint(seed: int, circle_level: int, cx: int, cy: int) -> str:
-    nodes, highway_edges, local_edges = build_chunk_graph(seed, cx, cy, circle_level)
+def chunk_fingerprint(seed: int, circle_level: int, local_density: int, motorway_strength: int, cx: int, cy: int) -> str:
+    nodes, highway_edges, local_edges = build_chunk_graph(seed, cx, cy, circle_level, local_density, motorway_strength)
     payload = {
         "nodes": [[round(x, 4), round(y, 4)] for x, y in nodes],
         "highway_edges": [list(edge) for edge in highway_edges],
@@ -25,10 +25,10 @@ def iter_coords(radius: int) -> Iterable[Tuple[int, int]]:
             yield cx, cy
 
 
-def build_snapshot(seed: int, circle_level: int, radius: int) -> Dict[str, str]:
+def build_snapshot(seed: int, circle_level: int, local_density: int, motorway_strength: int, radius: int) -> Dict[str, str]:
     out: Dict[str, str] = {}
     for cx, cy in iter_coords(radius):
-        out[f"{cx},{cy}"] = chunk_fingerprint(seed, circle_level, cx, cy)
+        out[f"{cx},{cy}"] = chunk_fingerprint(seed, circle_level, local_density, motorway_strength, cx, cy)
     return out
 
 
@@ -36,15 +36,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Check deterministic chunk generation hashes.")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--circle", type=int, default=100)
+    parser.add_argument("--density", type=int, default=100)
+    parser.add_argument("--motorway", type=int, default=100)
     parser.add_argument("--radius", type=int, default=2)
     parser.add_argument("--write", type=str, default="")
     parser.add_argument("--compare", type=str, default="")
     args = parser.parse_args()
 
-    snapshot = build_snapshot(args.seed, args.circle, args.radius)
+    snapshot = build_snapshot(args.seed, args.circle, args.density, args.motorway, args.radius)
 
     # Self-consistency check in-process for quick regression confidence.
-    snapshot_repeat = build_snapshot(args.seed, args.circle, args.radius)
+    snapshot_repeat = build_snapshot(args.seed, args.circle, args.density, args.motorway, args.radius)
     if snapshot != snapshot_repeat:
         raise SystemExit("Determinism check failed: snapshot mismatch between repeated runs.")
 

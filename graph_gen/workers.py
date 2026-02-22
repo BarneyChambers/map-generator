@@ -15,11 +15,13 @@ def _generate_chunk_task(
     version: int,
     global_seed: int,
     circle_level: int,
+    local_density: int,
+    motorway_strength: int,
     cx: int,
     cy: int,
 ) -> Tuple[int, int, int, object, float]:
     started = time.perf_counter()
-    chunk_data = build_chunk_graph(global_seed, cx, cy, circle_level)
+    chunk_data = build_chunk_graph(global_seed, cx, cy, circle_level, local_density, motorway_strength)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     return version, cx, cy, chunk_data, elapsed_ms
 
@@ -52,6 +54,8 @@ class ChunkWorkerPool:
         version: int,
         global_seed: int,
         circle_level: int,
+        local_density: int,
+        motorway_strength: int,
         coord: ChunkCoord,
     ) -> bool:
         key: JobKey = (version, coord[0], coord[1])
@@ -64,6 +68,8 @@ class ChunkWorkerPool:
             version,
             global_seed,
             circle_level,
+            local_density,
+            motorway_strength,
             coord[0],
             coord[1],
         )
