@@ -87,7 +87,7 @@ def main() -> None:
     input_rect = pygame.Rect(210, 20, 180, 40)
     apply_rect = pygame.Rect(405, 20, 120, 40)
 
-    slider_panel_rect = pygame.Rect(16, UI_HEIGHT + 10, 300, 338)
+    slider_panel_rect = pygame.Rect(16, UI_HEIGHT + 10, 300, 438)
     slider_rects: Dict[str, pygame.Rect] = {
         "circles": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 50, 250, 6),
         "density": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 100, 250, 6),
@@ -95,6 +95,8 @@ def main() -> None:
         "constraint": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 200, 250, 6),
         "rivers": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 250, 250, 6),
         "river_complexity": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 300, 250, 6),
+        "rail_strength": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 350, 250, 6),
+        "station_density": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 400, 250, 6),
     }
     slider_labels = {
         "circles": "Circles",
@@ -103,6 +105,8 @@ def main() -> None:
         "constraint": "Constraint",
         "rivers": "Rivers",
         "river_complexity": "River Complexity",
+        "rail_strength": "Rail Strength",
+        "station_density": "Station Density",
     }
 
     current_seed = 1
@@ -122,6 +126,8 @@ def main() -> None:
         "constraint": 100,
         "rivers": 45,
         "river_complexity": 45,
+        "rail_strength": 60,
+        "station_density": 55,
     }
     staged_slider_values = dict(slider_values)
 
@@ -137,6 +143,18 @@ def main() -> None:
 
     gen_latencies_ms: List[float] = []
     perf_stats = {"submitted": 0, "completed": 0, "visible": 0, "missing_chunks": 0, "missing_surfaces": 0}
+    component_visibility: Dict[str, bool] = {
+        "railroad": True,
+        "rivers": True,
+        "highways": True,
+        "big_roads": True,
+        "small_roads": True,
+    }
+
+    def refresh_surface_cache() -> None:
+        nonlocal current_surface_zoom_key
+        current_surface_zoom_key += 1
+        chunk_surface_cache.clear()
 
     def reset_world_data() -> None:
         nonlocal world_version, current_surface_zoom_key, surface_zoom
@@ -158,9 +176,16 @@ def main() -> None:
             slider_values["constraint"],
             slider_values["rivers"],
             slider_values["river_complexity"],
+            slider_values["rail_strength"],
+            slider_values["station_density"],
         )
         chunk_cache[(cx, cy)] = chunk_data
-        chunk_surface_cache[(cx, cy, current_surface_zoom_key)] = build_chunk_surface(chunk_data, (cx, cy), zoom)
+        chunk_surface_cache[(cx, cy, current_surface_zoom_key)] = build_chunk_surface(
+            chunk_data,
+            (cx, cy),
+            zoom,
+            visibility=component_visibility,
+        )
 
     def commit_staged_sliders_if_changed() -> None:
         changed = False
@@ -268,11 +293,29 @@ def main() -> None:
                         input_text += event.unicode
                 elif event.key == pygame.K_F3:
                     show_perf_hud = not show_perf_hud
+                elif event.key == pygame.K_1:
+                    component_visibility["railroad"] = not component_visibility["railroad"]
+                    refresh_surface_cache()
+                elif event.key == pygame.K_2:
+                    component_visibility["rivers"] = not component_visibility["rivers"]
+                    refresh_surface_cache()
+                elif event.key == pygame.K_3:
+                    component_visibility["highways"] = not component_visibility["highways"]
+                    refresh_surface_cache()
+                elif event.key == pygame.K_4:
+                    component_visibility["big_roads"] = not component_visibility["big_roads"]
+                    refresh_surface_cache()
+                elif event.key == pygame.K_5:
+                    component_visibility["small_roads"] = not component_visibility["small_roads"]
+                    refresh_surface_cache()
+                elif event.key == pygame.K_0:
+                    for key in component_visibility:
+                        component_visibility[key] = True
+                    refresh_surface_cache()
 
         if abs(zoom - surface_zoom) > 1e-12:
             surface_zoom = zoom
-            current_surface_zoom_key += 1
-            chunk_surface_cache.clear()
+            refresh_surface_cache()
 
         drag_active = left_pressed and (is_panning or pan_candidate)
         moving = drag_active or zoomed_this_frame
@@ -327,6 +370,8 @@ def main() -> None:
                 slider_values["constraint"],
                 slider_values["rivers"],
                 slider_values["river_complexity"],
+                slider_values["rail_strength"],
+                slider_values["station_density"],
                 coord,
             ):
                 submitted += 1
@@ -345,7 +390,12 @@ def main() -> None:
         ]
         missing_surfaces.sort(key=lambda c: abs(c[0] - center_cx) + abs(c[1] - center_cy))
         for coord in missing_surfaces[:surface_budget]:
-            chunk_surface_cache[(coord[0], coord[1], current_surface_zoom_key)] = build_chunk_surface(chunk_cache[coord], coord, zoom)
+            chunk_surface_cache[(coord[0], coord[1], current_surface_zoom_key)] = build_chunk_surface(
+                chunk_cache[coord],
+                coord,
+                zoom,
+                visibility=component_visibility,
+            )
 
         perf_stats["visible"] = len(visible_chunks)
         perf_stats["missing_chunks"] = len([c for c in visible_chunks if c not in chunk_cache])
@@ -363,6 +413,7 @@ def main() -> None:
             zoom,
             offset_x,
             offset_y,
+            draw_rivers=component_visibility["rivers"],
         )
         draw_graph(
             screen,
@@ -373,6 +424,7 @@ def main() -> None:
             zoom,
             offset_x,
             offset_y,
+            visibility=component_visibility,
             allow_uncached_fallback=True,
         )
         draw_button(screen, font, generate_rect, hovered_generate, "Generate")
@@ -387,6 +439,20 @@ def main() -> None:
         hud_hint = font.render("Drag to pan | Mouse wheel to zoom", True, (40, 44, 50))
         screen.blit(hud_seed, (540, 26))
         screen.blit(hud_hint, (760, 10))
+        vis_text = (
+            "Toggles 1:Rail "
+            f"[{'on' if component_visibility['railroad'] else 'off'}] "
+            "2:River "
+            f"[{'on' if component_visibility['rivers'] else 'off'}] "
+            "3:Highways "
+            f"[{'on' if component_visibility['highways'] else 'off'}] "
+            "4:Big "
+            f"[{'on' if component_visibility['big_roads'] else 'off'}] "
+            "5:Small "
+            f"[{'on' if component_visibility['small_roads'] else 'off'}] "
+            "0:Reset"
+        )
+        screen.blit(small_font.render(vis_text, True, (40, 44, 50)), (540, 54))
         mx, my = pygame.mouse.get_pos()
         coord_world = screen_to_world(mx, max(my, UI_HEIGHT + 1), zoom, offset_x, offset_y)
         coord_label = small_font.render(f"x:{coord_world[0]:.0f} y:{coord_world[1]:.0f}", True, (40, 44, 50))

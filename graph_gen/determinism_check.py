@@ -16,10 +16,12 @@ def chunk_fingerprint(
     constraint_strength: int,
     river_rarity: int,
     river_complexity: int,
+    rail_strength: int,
+    station_density: int,
     cx: int,
     cy: int,
 ) -> str:
-    nodes, highway_edges, local_edges = build_chunk_graph(
+    nodes, highway_edges, local_edges, rail_edges, stations = build_chunk_graph(
         seed,
         cx,
         cy,
@@ -29,11 +31,15 @@ def chunk_fingerprint(
         constraint_strength,
         river_rarity,
         river_complexity,
+        rail_strength,
+        station_density,
     )
     payload = {
         "nodes": [[round(x, 4), round(y, 4)] for x, y in nodes],
         "highway_edges": [list(edge) for edge in highway_edges],
         "local_edges": [list(edge) for edge in local_edges],
+        "rail_edges": [list(edge) for edge in rail_edges],
+        "stations": [list(station) for station in stations],
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -53,6 +59,8 @@ def build_snapshot(
     constraint_strength: int,
     river_rarity: int,
     river_complexity: int,
+    rail_strength: int,
+    station_density: int,
     radius: int,
 ) -> Dict[str, str]:
     out: Dict[str, str] = {}
@@ -65,6 +73,8 @@ def build_snapshot(
             constraint_strength,
             river_rarity,
             river_complexity,
+            rail_strength,
+            station_density,
             cx,
             cy,
         )
@@ -80,18 +90,38 @@ def main() -> None:
     parser.add_argument("--constraint", type=int, default=100)
     parser.add_argument("--rivers", type=int, default=45)
     parser.add_argument("--river-complexity", type=int, default=45)
+    parser.add_argument("--rail-strength", type=int, default=60)
+    parser.add_argument("--station-density", type=int, default=55)
     parser.add_argument("--radius", type=int, default=2)
     parser.add_argument("--write", type=str, default="")
     parser.add_argument("--compare", type=str, default="")
     args = parser.parse_args()
 
     snapshot = build_snapshot(
-        args.seed, args.circle, args.density, args.motorway, args.constraint, args.rivers, args.river_complexity, args.radius
+        args.seed,
+        args.circle,
+        args.density,
+        args.motorway,
+        args.constraint,
+        args.rivers,
+        args.river_complexity,
+        args.rail_strength,
+        args.station_density,
+        args.radius,
     )
 
     # Self-consistency check in-process for quick regression confidence.
     snapshot_repeat = build_snapshot(
-        args.seed, args.circle, args.density, args.motorway, args.constraint, args.rivers, args.river_complexity, args.radius
+        args.seed,
+        args.circle,
+        args.density,
+        args.motorway,
+        args.constraint,
+        args.rivers,
+        args.river_complexity,
+        args.rail_strength,
+        args.station_density,
+        args.radius,
     )
     if snapshot != snapshot_repeat:
         raise SystemExit("Determinism check failed: snapshot mismatch between repeated runs.")

@@ -2,7 +2,21 @@ import math
 import random
 from typing import Dict, List, Literal, Set, Tuple
 
-from .config import CHUNK_SIZE, MAX_CHUNK_RADIUS, UI_HEIGHT, VISIBLE_PAD, ChunkData, ClassedEdge, DistrictProfile, Edge, Node, RoadClass
+from .config import (
+    CHUNK_SIZE,
+    MAX_CHUNK_RADIUS,
+    UI_HEIGHT,
+    VISIBLE_PAD,
+    ChunkData,
+    ClassedEdge,
+    ClassedRailEdge,
+    DistrictProfile,
+    Edge,
+    Node,
+    RailClass,
+    RoadClass,
+    Station,
+)
 from .geometry import (
     add_edge,
     chunk_coords_for_world,
@@ -19,6 +33,15 @@ def boundary_anchors(global_seed: int, axis: str, line_index: int, orth_index: i
     rng = random.Random(stable_mix(global_seed, axis_flag, line_index, orth_index))
     count = rng.randint(2, 4)
     values = [rng.uniform(0.1, 0.9) for _ in range(count)]
+    values.sort()
+    return values
+
+
+def rail_boundary_anchors(global_seed: int, axis: str, line_index: int, orth_index: int) -> List[float]:
+    axis_flag = 21 if axis == "v" else 22
+    rng = random.Random(stable_mix(global_seed, 1400, axis_flag, line_index, orth_index))
+    count = rng.randint(1, 2)
+    values = [rng.uniform(0.14, 0.86) for _ in range(count)]
     values.sort()
     return values
 
@@ -619,13 +642,17 @@ def segment_min_distance(a1: Node, a2: Node, b1: Node, b2: Node) -> float:
 
 
 def chunk_debug_stats(chunk_data: ChunkData) -> Dict[str, int]:
-    nodes, highway_edges, local_edges = chunk_data
+    nodes, highway_edges, local_edges, rail_edges, stations = chunk_data
     degree: Dict[int, int] = {}
     for edge in highway_edges:
         a, b = edge[0], edge[1]
         degree[a] = degree.get(a, 0) + 1
         degree[b] = degree.get(b, 0) + 1
     for edge in local_edges:
+        a, b = edge[0], edge[1]
+        degree[a] = degree.get(a, 0) + 1
+        degree[b] = degree.get(b, 0) + 1
+    for edge in rail_edges:
         a, b = edge[0], edge[1]
         degree[a] = degree.get(a, 0) + 1
         degree[b] = degree.get(b, 0) + 1
@@ -646,6 +673,8 @@ def chunk_debug_stats(chunk_data: ChunkData) -> Dict[str, int]:
         "nodes": len(nodes),
         "highway_edges": len(highway_edges),
         "local_edges": len(local_edges),
+        "rail_edges": len(rail_edges),
+        "stations": len(stations),
         "isolated_nodes": isolated_nodes,
         "dead_ends": dead_ends,
         "intersections": intersections,
@@ -663,10 +692,23 @@ def build_chunk_graph(
     constraint_strength: int = 100,
     river_rarity: int = 45,
     river_complexity: int = 45,
+    rail_strength: int = 60,
+    station_density: int = 55,
 ) -> ChunkData:
     rng = random.Random(
         stable_mix(
-            global_seed, 99, cx, cy, circle_level, local_density, motorway_strength, constraint_strength, river_rarity, river_complexity
+            global_seed,
+            99,
+            cx,
+            cy,
+            circle_level,
+            local_density,
+            motorway_strength,
+            constraint_strength,
+            river_rarity,
+            river_complexity,
+            rail_strength,
+            station_density,
         )
     )
     nodes: List[Node] = []
@@ -1399,13 +1441,393 @@ def build_chunk_graph(
         if not changed:
             break
 
+    rail_strength_t = clamp(rail_strength / 100.0, 0.0, 1.0)
+    station_density_t = clamp(station_density / 100.0, 0.0, 1.0)
+    rail_edges: List[Edge] = []
+    rail_edge_set: Set[Edge] = set()
+    rail_edge_class: Dict[Edge, RailClass] = {}
+    side_rail_boundary: Dict[str, List[int]] = {"W": [], "E": [], "N": [], "S": []}
+
+    for t in rail_boundary_anchors(global_seed, "v", cx, cy):
+        side_rail_boundary["W"].append(ensure_node(nodes, node_lookup, (x0, y0 + t * CHUNK_SIZE)))
+    for t in rail_boundary_anchors(global_seed, "v", cx + 1, cy):
+        side_rail_boundary["E"].append(ensure_node(nodes, node_lookup, (x1, y0 + t * CHUNK_SIZE)))
+    for t in rail_boundary_anchors(global_seed, "h", cy, cx):
+        side_rail_boundary["N"].append(ensure_node(nodes, node_lookup, (x0 + t * CHUNK_SIZE, y0)))
+    for t in rail_boundary_anchors(global_seed, "h", cy + 1, cx):
+        side_rail_boundary["S"].append(ensure_node(nodes, node_lookup, (x0 + t * CHUNK_SIZE, y1)))
+
+    def pick_rail_anchor(side: str, lane_id: int, target_t: float) -> int:
+        anchors = side_rail_boundary[side]
+        if not anchors:
+            return center_idx
+        if side in ("W", "E"):
+            target_y = y0 + target_t * CHUNK_SIZE
+            return min(anchors, key=lambda idx: abs(nodes[idx][1] - target_y))
+        target_x = x0 + target_t * CHUNK_SIZE
+        return min(anchors, key=lambda idx: abs(nodes[idx][0] - target_x))
+
+    def rail_crossing_blocked(a: int, b: int, allow_major_crossings: bool = False) -> bool:
+        a_pt = nodes[a]
+        b_pt = nodes[b]
+        for h1, h2 in highway_edges:
+            if a in (h1, h2) or b in (h1, h2):
+                continue
+            if not segments_intersect(a_pt, b_pt, nodes[h1], nodes[h2]):
+                continue
+            highway_key = (h1, h2) if h1 < h2 else (h2, h1)
+            if highway_key in motorway_edge_set and not allow_major_crossings:
+                return True
+            if allow_major_crossings:
+                continue
+            pass_token = stable_mix(
+                global_seed,
+                2400,
+                min(a, b),
+                max(a, b),
+                min(h1, h2),
+                max(h1, h2),
+            ) % 100
+            if pass_token >= 20:
+                return True
+        return False
+
+    def add_rail_edge(
+        a: int,
+        b: int,
+        rail_class: RailClass,
+        allow_major_crossings: bool = False,
+    ) -> bool:
+        if a == b:
+            return False
+        if math.dist(nodes[a], nodes[b]) < 30.0:
+            return False
+        if rail_crossing_blocked(a, b, allow_major_crossings=allow_major_crossings):
+            return False
+        if not add_edge(rail_edges, rail_edge_set, a, b):
+            return False
+        key = (a, b) if a < b else (b, a)
+        rail_edge_class[key] = rail_class
+        return True
+
+    def remove_rail_edge(a: int, b: int) -> None:
+        key = (a, b) if a < b else (b, a)
+        rail_edge_set.discard(key)
+        rail_edge_class.pop(key, None)
+        if key in rail_edges:
+            rail_edges.remove(key)
+
+    def add_regional_polyline(poly_nodes: List[int]) -> None:
+        if len(poly_nodes) < 2:
+            return
+        added: List[Tuple[int, int]] = []
+        for i in range(len(poly_nodes) - 1):
+            u = poly_nodes[i]
+            v = poly_nodes[i + 1]
+            if add_rail_edge(u, v, "regional_rail", allow_major_crossings=True):
+                added.append((u, v))
+                continue
+            for ru, rv in added:
+                remove_rail_edge(ru, rv)
+            add_rail_edge(poly_nodes[0], poly_nodes[-1], "regional_rail", allow_major_crossings=True)
+            return
+
+    def rail_components_for_class(target_class: RailClass) -> List[Set[int]]:
+        adjacency: Dict[int, Set[int]] = {}
+        for a, b in rail_edges:
+            key = (a, b) if a < b else (b, a)
+            if rail_edge_class.get(key) != target_class:
+                continue
+            adjacency.setdefault(a, set()).add(b)
+            adjacency.setdefault(b, set()).add(a)
+        comps: List[Set[int]] = []
+        seen: Set[int] = set()
+        for start in adjacency:
+            if start in seen:
+                continue
+            stack = [start]
+            seen.add(start)
+            comp: Set[int] = set()
+            while stack:
+                cur = stack.pop()
+                comp.add(cur)
+                for nxt in adjacency.get(cur, set()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            comps.append(comp)
+        return comps
+
+    def enforce_connected_regional_backbone() -> None:
+        for _ in range(5):
+            comps = rail_components_for_class("regional_rail")
+            if len(comps) <= 1:
+                return
+            main = max(comps, key=len)
+            changed = False
+            main_nodes = sorted(main, key=lambda idx: (nodes[idx][0], nodes[idx][1]))
+            for comp in [c for c in comps if c is not main]:
+                comp_nodes = sorted(comp, key=lambda idx: (nodes[idx][0], nodes[idx][1]))
+                bridge_candidates: List[Tuple[float, int, int]] = []
+                for a in comp_nodes[: min(28, len(comp_nodes))]:
+                    nearest = sorted(main_nodes, key=lambda b: math.dist(nodes[a], nodes[b]))[:10]
+                    for b in nearest:
+                        d = math.dist(nodes[a], nodes[b])
+                        if d <= CHUNK_SIZE * 0.95:
+                            bridge_candidates.append((d, a, b))
+                bridge_candidates.sort(key=lambda t: t[0])
+                for _, a, b in bridge_candidates[:60]:
+                    if add_rail_edge(a, b, "regional_rail", allow_major_crossings=True):
+                        main.update(comp)
+                        main_nodes = sorted(main, key=lambda idx: (nodes[idx][0], nodes[idx][1]))
+                        changed = True
+                        break
+            if not changed:
+                return
+
+    def connect_regional_through(side_a: str, side_b: str, lane_id: int, lane_t: float) -> None:
+        a = pick_rail_anchor(side_a, lane_id, lane_t)
+        b = pick_rail_anchor(side_b, lane_id, lane_t)
+        # Prefer long straight rail trunks for a realistic corridor feel.
+        if add_rail_edge(a, b, "regional_rail", allow_major_crossings=True):
+            return
+        ax, ay = nodes[a]
+        bx, by = nodes[b]
+        dx = bx - ax
+        dy = by - ay
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-6:
+            return
+        nx = -dy / seg_len
+        ny = dx / seg_len
+        bend_rng = random.Random(stable_mix(global_seed, 2410, cx, cy, lane_id))
+        bend = bend_rng.uniform(-CHUNK_SIZE * 0.03, CHUNK_SIZE * 0.03)
+        bend2 = bend_rng.uniform(-CHUNK_SIZE * 0.015, CHUNK_SIZE * 0.015)
+        p1 = ensure_node(
+            nodes,
+            node_lookup,
+            (
+                clamp(ax + dx * 0.22 + nx * (bend * 0.85), x0 + 20.0, x1 - 20.0),
+                clamp(ay + dy * 0.22 + ny * (bend * 0.85), y0 + 20.0, y1 - 20.0),
+            ),
+        )
+        p2 = ensure_node(
+            nodes,
+            node_lookup,
+            (
+                clamp(ax + dx * 0.50 + nx * bend2, x0 + 20.0, x1 - 20.0),
+                clamp(ay + dy * 0.50 + ny * bend2, y0 + 20.0, y1 - 20.0),
+            ),
+        )
+        p3 = ensure_node(
+            nodes,
+            node_lookup,
+            (
+                clamp(ax + dx * 0.78 - nx * (bend * 0.70), x0 + 20.0, x1 - 20.0),
+                clamp(ay + dy * 0.78 - ny * (bend * 0.70), y0 + 20.0, y1 - 20.0),
+            ),
+        )
+        add_regional_polyline([a, p1, p2, p3, b])
+
+    macro_rcx = cx // 5
+    macro_rcy = cy // 5
+    rail_axis = stable_mix(global_seed, 2420, macro_rcx, macro_rcy) % 2
+    if rail_axis == 0:
+        lane_t = 0.16 + 0.68 * ((stable_mix(global_seed, 2421, 1, cy) % 1000) / 999.0)
+        connect_regional_through("W", "E", 1, lane_t)
+        secondary_sides = ("N", "S")
+    else:
+        lane_t = 0.16 + 0.68 * ((stable_mix(global_seed, 2421, 2, cx) % 1000) / 999.0)
+        connect_regional_through("N", "S", 1, lane_t)
+        secondary_sides = ("W", "E")
+
+    if (stable_mix(global_seed, 2422, macro_rcx, macro_rcy) % 100) < int(30 + rail_strength_t * 55):
+        lane_t2 = 0.14 + 0.72 * ((stable_mix(global_seed, 2423, cx, cy) % 1000) / 999.0)
+        if abs(lane_t2 - lane_t) < 0.16:
+            lane_t2 = clamp(lane_t2 + (0.22 if lane_t2 < 0.5 else -0.22), 0.12, 0.88)
+        connect_regional_through(secondary_sides[0], secondary_sides[1], 2, lane_t2)
+
+    regional_nodes: Set[int] = set()
+    for a, b in rail_edges:
+        key = (a, b) if a < b else (b, a)
+        if rail_edge_class.get(key) == "regional_rail":
+            regional_nodes.add(a)
+            regional_nodes.add(b)
+
+    # Hub fan-out should be rare and macro-scale, not every chunk.
+    central_rail_hub: int | None = None
+    hub_cell = 8
+    hub_macro_x = math.floor(cx / hub_cell)
+    hub_macro_y = math.floor(cy / hub_cell)
+    hub_cx = hub_macro_x * hub_cell + (stable_mix(global_seed, 2430, hub_macro_x, hub_macro_y) % hub_cell)
+    hub_cy = hub_macro_y * hub_cell + (stable_mix(global_seed, 2431, hub_macro_x, hub_macro_y) % hub_cell)
+    is_hub_chunk = (cx == hub_cx and cy == hub_cy and rail_strength_t >= 0.35)
+
+    if is_hub_chunk:
+        hub_rng = random.Random(stable_mix(global_seed, 2432, hub_macro_x, hub_macro_y))
+        hub_x = clamp(chunk_center[0] + hub_rng.uniform(-CHUNK_SIZE * 0.06, CHUNK_SIZE * 0.06), x0 + 90.0, x1 - 90.0)
+        hub_y = clamp(chunk_center[1] + hub_rng.uniform(-CHUNK_SIZE * 0.06, CHUNK_SIZE * 0.06), y0 + 90.0, y1 - 90.0)
+        central_rail_hub = ensure_node(nodes, node_lookup, (hub_x, hub_y))
+
+        regional_sorted = sorted(list(regional_nodes), key=lambda idx: (math.dist(nodes[idx], nodes[central_rail_hub]), idx))
+        hub_link_budget = 2 + int(round(rail_strength_t * 3.0))
+        linked = 0
+        for idx in regional_sorted:
+            if idx == central_rail_hub:
+                continue
+            d = math.dist(nodes[idx], nodes[central_rail_hub])
+            if d < 120.0 or d > 920.0:
+                continue
+            if add_rail_edge(central_rail_hub, idx, "regional_rail", allow_major_crossings=True):
+                linked += 1
+                if linked >= hub_link_budget:
+                    break
+        if linked == 0 and regional_sorted:
+            add_rail_edge(central_rail_hub, regional_sorted[0], "regional_rail", allow_major_crossings=True)
+
+        spoke_targets = list(set(local_hubs + local_boundary_indices + list(access_indices)))
+        spoke_targets = [idx for idx in spoke_targets if idx != central_rail_hub and idx not in regional_nodes]
+        spoke_targets.sort(key=lambda idx: stable_mix(global_seed, 2433, cx, cy, idx))
+        spoke_budget = 3 + int(round(rail_strength_t * 3.0))
+        used_angles: List[float] = []
+        for idx in spoke_targets:
+            if spoke_budget <= 0:
+                break
+            d = math.dist(nodes[idx], nodes[central_rail_hub])
+            if d < 220.0 or d > 860.0:
+                continue
+            dx = nodes[idx][0] - nodes[central_rail_hub][0]
+            dy = nodes[idx][1] - nodes[central_rail_hub][1]
+            ang = math.atan2(dy, dx)
+            too_close = False
+            for a in used_angles:
+                da = abs(ang - a)
+                da = min(da, math.tau - da)
+                if da < 0.78:
+                    too_close = True
+                    break
+            if too_close:
+                continue
+            if add_rail_edge(central_rail_hub, idx, "commuter_rail"):
+                used_angles.append(ang)
+                spoke_budget -= 1
+    else:
+        # Non-hub chunks: only light feeders into existing trunks.
+        feeder_count = 1 + int(round(rail_strength_t * 2.0))
+        feeder_targets = list(set(local_hubs + local_boundary_indices + list(access_indices)))
+        feeder_targets.sort(key=lambda idx: (nodes[idx][0], nodes[idx][1], idx))
+        regional_sorted = sorted(list(regional_nodes))
+        for fidx in range(feeder_count):
+            if not regional_sorted or not feeder_targets:
+                break
+            src = regional_sorted[stable_mix(global_seed, 2434, cx, cy, fidx) % len(regional_sorted)]
+            desired = 180.0 + 260.0 * ((stable_mix(global_seed, 2435, cx, cy, fidx) % 1000) / 999.0)
+            candidates = sorted(feeder_targets, key=lambda n: abs(math.dist(nodes[src], nodes[n]) - desired))
+            for cand in candidates[:18]:
+                d = math.dist(nodes[src], nodes[cand])
+                if 140.0 <= d <= 520.0 and add_rail_edge(src, cand, "commuter_rail"):
+                    break
+
+    # Hard invariant: keep one connected regional backbone.
+    enforce_connected_regional_backbone()
+
+    # Ensure commuter components attach to regional network or get pruned if tiny.
+    rail_adj: Dict[int, Set[int]] = {}
+    for a, b in rail_edges:
+        rail_adj.setdefault(a, set()).add(b)
+        rail_adj.setdefault(b, set()).add(a)
+    rail_comps: List[Set[int]] = []
+    seen_nodes: Set[int] = set()
+    for start in rail_adj:
+        if start in seen_nodes:
+            continue
+        stack = [start]
+        comp: Set[int] = set()
+        seen_nodes.add(start)
+        while stack:
+            cur = stack.pop()
+            comp.add(cur)
+            for nxt in rail_adj.get(cur, set()):
+                if nxt not in seen_nodes:
+                    seen_nodes.add(nxt)
+                    stack.append(nxt)
+        rail_comps.append(comp)
+
+    for comp in rail_comps:
+        comp_edges = [e for e in rail_edges if e[0] in comp and e[1] in comp]
+        comp_has_regional = any(
+            rail_edge_class.get((a, b) if a < b else (b, a)) == "regional_rail" for a, b in comp_edges
+        )
+        if comp_has_regional:
+            continue
+        if not regional_nodes:
+            for a, b in list(comp_edges):
+                remove_rail_edge(a, b)
+            continue
+        source = min(comp, key=lambda idx: math.dist(nodes[idx], chunk_center))
+        target = min(regional_nodes, key=lambda idx: math.dist(nodes[idx], nodes[source]))
+        connected = False
+        if math.dist(nodes[source], nodes[target]) <= 430.0:
+            connected = add_rail_edge(source, target, "commuter_rail")
+        if not connected:
+            for a, b in list(comp_edges):
+                remove_rail_edge(a, b)
+
+    rail_node_degree: Dict[int, int] = {}
+    rail_node_classes: Dict[int, Set[RailClass]] = {}
+    for a, b in rail_edges:
+        key = (a, b) if a < b else (b, a)
+        rclass = rail_edge_class.get(key, "commuter_rail")
+        rail_node_degree[a] = rail_node_degree.get(a, 0) + 1
+        rail_node_degree[b] = rail_node_degree.get(b, 0) + 1
+        rail_node_classes.setdefault(a, set()).add(rclass)
+        rail_node_classes.setdefault(b, set()).add(rclass)
+
+    boundary_rail_nodes = set(side_rail_boundary["W"] + side_rail_boundary["E"] + side_rail_boundary["N"] + side_rail_boundary["S"])
+    stations: List[Station] = []
+    station_nodes: Set[int] = set()
+
+    def station_id_for(node_idx: int, tier: str) -> int:
+        x, y = nodes[node_idx]
+        tier_flag = 1 if tier == "regional_hub" else 2
+        return stable_mix(global_seed, 2450, int(round(x)), int(round(y)), tier_flag)
+
+    def add_station(node_idx: int, tier: str, min_spacing: float) -> None:
+        if node_idx in station_nodes:
+            return
+        for existing_idx, _, _ in stations:
+            if math.dist(nodes[node_idx], nodes[existing_idx]) < min_spacing:
+                return
+        station_nodes.add(node_idx)
+        stations.append((node_idx, tier, station_id_for(node_idx, tier)))
+
+    if central_rail_hub is not None:
+        add_station(central_rail_hub, "regional_hub", min_spacing=0.0)
+
+    for node_idx in sorted(rail_node_degree.keys()):
+        deg = rail_node_degree[node_idx]
+        classes = rail_node_classes.get(node_idx, set())
+        regional = "regional_rail" in classes
+        local = "commuter_rail" in classes
+        if regional and (deg >= 3 or (node_idx in boundary_rail_nodes and deg >= 2)):
+            keep = 30 + int(65 * station_density_t)
+            if (stable_mix(global_seed, 2451, node_idx) % 100) < keep:
+                add_station(node_idx, "regional_hub", min_spacing=220.0 - 80.0 * station_density_t)
+        elif local:
+            keep = 8 + int(60 * station_density_t)
+            if (stable_mix(global_seed, 2452, node_idx) % 100) < keep:
+                add_station(node_idx, "local_stop", min_spacing=140.0 - 55.0 * station_density_t)
+
     classed_highways: List[ClassedEdge] = []
     for a, b in highway_edges:
         edge = (a, b) if a < b else (b, a)
         road_class: RoadClass = "motorway" if edge in motorway_edge_set else "arterial"
         classed_highways.append((a, b, road_class))
     classed_locals: List[ClassedEdge] = [(a, b, local_edge_class.get((a, b) if a < b else (b, a), "residential")) for a, b in local_edges]
-    return nodes, classed_highways, classed_locals
+    classed_rails: List[ClassedRailEdge] = [
+        (a, b, rail_edge_class.get((a, b) if a < b else (b, a), "commuter_rail")) for a, b in rail_edges
+    ]
+    return nodes, classed_highways, classed_locals, classed_rails, stations
 
 
 def visible_world_rect(
@@ -1444,6 +1866,8 @@ def ensure_visible_chunks(
     constraint_strength: int,
     river_rarity: int,
     river_complexity: int,
+    rail_strength: int,
+    station_density: int,
     width: int,
     height: int,
     zoom: float,
@@ -1468,6 +1892,8 @@ def ensure_visible_chunks(
             constraint_strength,
             river_rarity,
             river_complexity,
+            rail_strength,
+            station_density,
         )
     return visible
 

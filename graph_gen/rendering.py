@@ -12,6 +12,7 @@ from .config import (
     WHITE,
     WIDTH,
     ChunkData,
+    RailClass,
     RoadClass,
 )
 from .generation import get_water_features, water_channel_width_at_progress
@@ -23,6 +24,10 @@ ROAD_COLORS: Dict[RoadClass, Tuple[Tuple[int, int, int], Tuple[int, int, int], T
     "arterial": ((86, 98, 116), (182, 197, 219), None),
     "collector": ((98, 108, 124), (205, 214, 226), None),
     "residential": ((90, 98, 112), (176, 184, 196), None),
+}
+RAIL_COLORS: Dict[RailClass, Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = {
+    "regional_rail": ((175, 16, 128), (255, 66, 214)),
+    "commuter_rail": ((148, 28, 120), (255, 108, 228)),
 }
 
 
@@ -105,6 +110,27 @@ def should_draw_local_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoo
     return screen_len >= 1.15
 
 
+def should_draw_rail_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoom: float, rail_class: RailClass) -> bool:
+    if rail_class == "regional_rail":
+        return zoom >= 0.12
+    x1, y1 = nodes[a]
+    x2, y2 = nodes[b]
+    screen_len = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 * zoom
+    if zoom < 0.22:
+        return screen_len >= 4.0
+    if zoom < 0.34:
+        return screen_len >= 2.6
+    return zoom >= 0.18
+
+
+def _road_class_visible(road_class: RoadClass, visibility: Dict[str, bool]) -> bool:
+    if road_class == "motorway":
+        return visibility.get("highways", True)
+    if road_class in ("arterial", "collector"):
+        return visibility.get("big_roads", True)
+    return visibility.get("small_roads", True)
+
+
 def draw_land_overlay(
     screen: pygame.Surface,
     global_seed: int,
@@ -113,7 +139,10 @@ def draw_land_overlay(
     zoom: float,
     offset_x: float,
     offset_y: float,
+    draw_rivers: bool = True,
 ) -> None:
+    if not draw_rivers:
+        return
     overlay = pygame.Surface((WIDTH, HEIGHT - UI_HEIGHT), pygame.SRCALPHA)
     channels = get_water_features(global_seed, river_rarity, river_complexity)
     point_step = 1
@@ -206,8 +235,20 @@ def draw_classed_edge(
     )
 
 
-def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: float) -> Tuple[pygame.Surface, int]:
-    nodes, highway_edges, local_edges = chunk_data
+def build_chunk_surface(
+    chunk_data: ChunkData,
+    coord: Tuple[int, int],
+    zoom: float,
+    visibility: Dict[str, bool] | None = None,
+) -> Tuple[pygame.Surface, int]:
+    if visibility is None:
+        visibility = {
+            "railroad": True,
+            "highways": True,
+            "big_roads": True,
+            "small_roads": True,
+        }
+    nodes, highway_edges, local_edges, rail_edges, stations = chunk_data
     chunk_x = coord[0] * CHUNK_SIZE
     chunk_y = coord[1] * CHUNK_SIZE
     pad = max(6, int(16 * zoom))
@@ -216,6 +257,8 @@ def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: flo
     chunk_surface = pygame.Surface((surf_w, surf_h), pygame.SRCALPHA)
 
     for a, b, road_class in local_edges:
+        if not _road_class_visible(road_class, visibility):
+            continue
         if not should_draw_local_edge(nodes, a, b, zoom, road_class):
             continue
         x1, y1 = nodes[a]
@@ -227,6 +270,8 @@ def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: flo
         draw_classed_edge(chunk_surface, (sx1, sy1), (sx2, sy2), road_class, zoom, anti_alias_thin=True)
 
     for a, b, road_class in highway_edges:
+        if not _road_class_visible(road_class, visibility):
+            continue
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
         sx1 = (x1 - chunk_x) * zoom + pad
@@ -234,6 +279,33 @@ def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: flo
         sx2 = (x2 - chunk_x) * zoom + pad
         sy2 = (y2 - chunk_y) * zoom + pad
         draw_classed_edge(chunk_surface, (sx1, sy1), (sx2, sy2), road_class, zoom, anti_alias_thin=False)
+
+    if visibility.get("railroad", True):
+        for a, b, rail_class in rail_edges:
+            if not should_draw_rail_edge(nodes, a, b, zoom, rail_class):
+                continue
+            x1, y1 = nodes[a]
+            x2, y2 = nodes[b]
+            sx1 = (x1 - chunk_x) * zoom + pad
+            sy1 = (y1 - chunk_y) * zoom + pad
+            sx2 = (x2 - chunk_x) * zoom + pad
+            sy2 = (y2 - chunk_y) * zoom + pad
+            casing, fill = RAIL_COLORS[rail_class]
+            outer = max(2, int((3.6 if rail_class == "regional_rail" else 2.8) * zoom))
+            inner = max(1, int(outer * 0.66))
+            pygame.draw.line(chunk_surface, casing, (sx1, sy1), (sx2, sy2), outer)
+            pygame.draw.line(chunk_surface, fill, (sx1, sy1), (sx2, sy2), inner)
+
+        for node_idx, tier, _station_id in stations:
+            if tier == "local_stop" and zoom < 0.3:
+                continue
+            x, y = nodes[node_idx]
+            sx = int((x - chunk_x) * zoom + pad)
+            sy = int((y - chunk_y) * zoom + pad)
+            r_outer = max(2, int((3.8 if tier == "regional_hub" else 2.9) * zoom))
+            r_inner = max(1, int(r_outer * 0.55))
+            pygame.draw.circle(chunk_surface, (176, 22, 134), (sx, sy), r_outer)
+            pygame.draw.circle(chunk_surface, (255, 186, 236), (sx, sy), r_inner)
 
     return chunk_surface, pad
 
@@ -245,10 +317,20 @@ def draw_chunk_lines(
     zoom: float,
     offset_x: float,
     offset_y: float,
+    visibility: Dict[str, bool] | None = None,
 ) -> None:
-    nodes, highway_edges, local_edges = chunk_data
+    if visibility is None:
+        visibility = {
+            "railroad": True,
+            "highways": True,
+            "big_roads": True,
+            "small_roads": True,
+        }
+    nodes, highway_edges, local_edges, rail_edges, stations = chunk_data
 
     for a, b, road_class in local_edges:
+        if not _road_class_visible(road_class, visibility):
+            continue
         if not should_draw_local_edge(nodes, a, b, zoom, road_class):
             continue
         x1, y1 = nodes[a]
@@ -258,11 +340,37 @@ def draw_chunk_lines(
         draw_classed_edge(target, (sx1, sy1), (sx2, sy2), road_class, zoom, anti_alias_thin=True)
 
     for a, b, road_class in highway_edges:
+        if not _road_class_visible(road_class, visibility):
+            continue
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
         sx1, sy1 = world_to_screen(x1, y1, zoom, offset_x, offset_y)
         sx2, sy2 = world_to_screen(x2, y2, zoom, offset_x, offset_y)
         draw_classed_edge(target, (sx1, sy1), (sx2, sy2), road_class, zoom, anti_alias_thin=False)
+
+    if visibility.get("railroad", True):
+        for a, b, rail_class in rail_edges:
+            if not should_draw_rail_edge(nodes, a, b, zoom, rail_class):
+                continue
+            x1, y1 = nodes[a]
+            x2, y2 = nodes[b]
+            sx1, sy1 = world_to_screen(x1, y1, zoom, offset_x, offset_y)
+            sx2, sy2 = world_to_screen(x2, y2, zoom, offset_x, offset_y)
+            casing, fill = RAIL_COLORS[rail_class]
+            outer = max(2, int((3.6 if rail_class == "regional_rail" else 2.8) * zoom))
+            inner = max(1, int(outer * 0.66))
+            pygame.draw.line(target, casing, (sx1, sy1), (sx2, sy2), outer)
+            pygame.draw.line(target, fill, (sx1, sy1), (sx2, sy2), inner)
+
+        for node_idx, tier, _station_id in stations:
+            if tier == "local_stop" and zoom < 0.3:
+                continue
+            x, y = nodes[node_idx]
+            sx, sy = world_to_screen(x, y, zoom, offset_x, offset_y)
+            r_outer = max(2, int((3.8 if tier == "regional_hub" else 2.9) * zoom))
+            r_inner = max(1, int(r_outer * 0.55))
+            pygame.draw.circle(target, (176, 22, 134), (int(sx), int(sy)), r_outer)
+            pygame.draw.circle(target, (255, 186, 236), (int(sx), int(sy)), r_inner)
 
 
 def draw_graph(
@@ -274,6 +382,7 @@ def draw_graph(
     zoom: float,
     offset_x: float,
     offset_y: float,
+    visibility: Dict[str, bool] | None = None,
     allow_uncached_fallback: bool = True,
 ) -> None:
     for coord in visible_chunks:
@@ -282,7 +391,7 @@ def draw_graph(
         cache_key = (coord[0], coord[1], current_zoom_bucket)
         if cache_key not in chunk_surface_cache:
             if allow_uncached_fallback:
-                draw_chunk_lines(screen, chunk_cache[coord], coord, zoom, offset_x, offset_y)
+                draw_chunk_lines(screen, chunk_cache[coord], coord, zoom, offset_x, offset_y, visibility=visibility)
             continue
         cached_surface, pad = chunk_surface_cache[cache_key]
         top_left_x = coord[0] * CHUNK_SIZE
