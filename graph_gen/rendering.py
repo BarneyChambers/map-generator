@@ -13,6 +13,7 @@ from .config import (
     ChunkData,
     RoadClass,
 )
+from .generation import river_centerline_y, river_half_width
 from .geometry import clamp, world_to_screen
 
 # Class-aware visual style for Sprint 2 hierarchy rendering.
@@ -80,25 +81,49 @@ def segment_outside_view(sx1: float, sy1: float, sx2: float, sy2: float) -> bool
 
 def should_draw_local_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoom: float, road_class: RoadClass) -> bool:
     if road_class == "collector":
-        if zoom >= 0.55:
+        if zoom >= 0.52:
             return True
     else:
-        if zoom >= 0.65:
+        if zoom >= 0.72:
             return True
     x1, y1 = nodes[a]
     x2, y2 = nodes[b]
     screen_len = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 * zoom
     if road_class == "collector":
         if zoom < 0.3:
-            return screen_len >= 1.2
+            return screen_len >= 1.5
         if zoom < 0.45:
-            return screen_len >= 0.95
-        return screen_len >= 0.75
+            return screen_len >= 1.15
+        return screen_len >= 0.9
     if zoom < 0.3:
-        return screen_len >= 2.0
+        return screen_len >= 3.1
     if zoom < 0.45:
-        return screen_len >= 1.4
-    return screen_len >= 1.0
+        return screen_len >= 2.3
+    if zoom < 0.6:
+        return screen_len >= 1.5
+    return screen_len >= 1.15
+
+
+def draw_land_overlay(
+    screen: pygame.Surface,
+    global_seed: int,
+    zoom: float,
+    offset_x: float,
+    offset_y: float,
+) -> None:
+    overlay = pygame.Surface((WIDTH, HEIGHT - UI_HEIGHT), pygame.SRCALPHA)
+    points: List[Tuple[float, float]] = []
+    step = 80
+    for sx in range(-step, WIDTH + step + 1, step):
+        world_x = (sx - offset_x) / zoom
+        world_y = river_centerline_y(global_seed, world_x)
+        sy = world_y * zoom + offset_y - UI_HEIGHT
+        points.append((sx, sy))
+    if len(points) >= 2:
+        width = max(18, int(river_half_width(global_seed) * zoom * 2.0))
+        pygame.draw.lines(overlay, (68, 112, 170, 120), False, points, width)
+        pygame.draw.lines(overlay, (110, 162, 215, 120), False, points, max(2, int(width * 0.5)))
+    screen.blit(overlay, (0, UI_HEIGHT))
 
 
 def draw_classed_edge(

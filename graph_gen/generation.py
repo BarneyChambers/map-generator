@@ -75,7 +75,64 @@ def sample_district_profile(global_seed: int, cx: int, cy: int) -> DistrictProfi
     return grid_weight, spacing, organic_curvature
 
 
-def sample_land_multiplier(global_seed: int, x: float, y: float) -> float:
+def city_center(global_seed: int) -> Node:
+    center_x = float((stable_mix(global_seed, 1201) % 24001) - 12000)
+    center_y = float((stable_mix(global_seed, 1202) % 24001) - 12000)
+    return center_x, center_y
+
+
+def sample_city_centrality(global_seed: int, x: float, y: float) -> float:
+    cx, cy = city_center(global_seed)
+    d = math.dist((x, y), (cx, cy))
+    return clamp(math.exp(-d / 12000.0), 0.0, 1.0)
+
+
+def river_centerline_y(global_seed: int, x: float) -> float:
+    phase_a = ((stable_mix(global_seed, 1211) & 0xFFFF) / 65535.0) * math.tau
+    phase_b = ((stable_mix(global_seed, 1212) & 0xFFFF) / 65535.0) * math.tau
+    base = float((stable_mix(global_seed, 1213) % 12001) - 6000)
+    return (
+        base
+        + 620.0 * math.sin(x * 0.00022 + phase_a)
+        + 210.0 * math.sin(x * 0.00064 + phase_b)
+    )
+
+
+def river_half_width(global_seed: int) -> float:
+    return 120.0 + float(stable_mix(global_seed, 1214) % 120)
+
+
+def sample_river_distance(global_seed: int, x: float, y: float) -> float:
+    return abs(y - river_centerline_y(global_seed, x))
+
+
+def edge_crosses_river(global_seed: int, a: Node, b: Node) -> bool:
+    ay = a[1] - river_centerline_y(global_seed, a[0])
+    by = b[1] - river_centerline_y(global_seed, b[0])
+    return (ay < 0.0 < by) or (by < 0.0 < ay)
+
+
+def is_bridge_band(global_seed: int, x: float) -> bool:
+    spacing = 1900.0
+    band = 220.0
+    offset = float((stable_mix(global_seed, 1215) % 1900))
+    lane = (x - offset) % spacing
+    lane = min(lane, spacing - lane)
+    return lane < band
+
+
+def sample_park_multiplier(global_seed: int, x: float, y: float) -> float:
+    p1 = ((stable_mix(global_seed, 1221) & 0xFFFF) / 65535.0) * math.tau
+    p2 = ((stable_mix(global_seed, 1222) & 0xFFFF) / 65535.0) * math.tau
+    park_noise = 0.5 + 0.5 * math.sin(x * 0.00034 + p1) * math.cos(y * 0.00031 + p2)
+    if park_noise < 0.14:
+        return 0.45
+    if park_noise < 0.22:
+        return 0.70
+    return 1.0
+
+
+def sample_land_multiplier(global_seed: int, x: float, y: float, constraint_strength: int) -> float:
     # World-space deterministic mask: buildable / constrained / blocked.
     p1 = ((stable_mix(global_seed, 990) & 0xFFFF) / 65535.0) * math.tau
     p2 = ((stable_mix(global_seed, 991) & 0xFFFF) / 65535.0) * math.tau
@@ -87,12 +144,30 @@ def sample_land_multiplier(global_seed: int, x: float, y: float) -> float:
     score = 0.45 * low_a + 0.35 * low_b + 0.20 * low_c
     # Keep constrained areas, but avoid giant fully-empty local-road voids.
     if score < 0.12:
-        return 0.18
-    if score < 0.28:
-        return 0.40
-    if score < 0.45:
-        return 0.70
-    return 1.0
+        base = 0.18
+    elif score < 0.28:
+        base = 0.40
+    elif score < 0.45:
+        base = 0.70
+    else:
+        base = 1.0
+    river_d = sample_river_distance(global_seed, x, y)
+    river_w = river_half_width(global_seed)
+    if river_d < river_w * 0.9:
+        river_mult = 0.04
+    elif river_d < river_w * 1.35:
+        river_mult = 0.20
+    elif river_d < river_w * 1.9:
+        river_mult = 0.55
+    else:
+        river_mult = 1.0
+    park_mult = sample_park_multiplier(global_seed, x, y)
+    core_mult = 0.78 + 0.35 * sample_city_centrality(global_seed, x, y)
+    constrained = clamp(base * river_mult * park_mult * core_mult, 0.04, 1.0)
+
+    # 0% => constraints disabled, 100% => baseline, >100% => stronger suppression.
+    blend = clamp(constraint_strength / 100.0, 0.0, 2.2)
+    return clamp(1.0 - (1.0 - constrained) * blend, 0.03, 1.0)
 
 
 def crosses_highway(
@@ -209,8 +284,9 @@ def build_chunk_graph(
     circle_level: int,
     local_density: int = 100,
     motorway_strength: int = 100,
+    constraint_strength: int = 100,
 ) -> ChunkData:
-    rng = random.Random(stable_mix(global_seed, 99, cx, cy, circle_level, local_density, motorway_strength))
+    rng = random.Random(stable_mix(global_seed, 99, cx, cy, circle_level, local_density, motorway_strength, constraint_strength))
     nodes: List[Node] = []
     node_lookup: Dict[Tuple[float, float], int] = {}
 
@@ -262,6 +338,10 @@ def build_chunk_graph(
     trunk_count = max(3, min(5, boundary_count // 2))
     motorway_strength_t = clamp(motorway_strength / 100.0, 0.0, 1.0)
     density_t = clamp(local_density / 100.0, 0.35, 1.85)
+    chunk_center = (x0 + CHUNK_SIZE * 0.5, y0 + CHUNK_SIZE * 0.5)
+    core_t = sample_city_centrality(global_seed, chunk_center[0], chunk_center[1])
+    seam_density_t = density_t
+    density_t = clamp(density_t * (0.72 + 0.95 * core_t), 0.35, 2.0)
     macro_cx = cx // 6
     macro_cy = cy // 6
     motorway_target = max(1, min(3, 1 + int(round(motorway_strength_t * 2.0))))
@@ -445,6 +525,33 @@ def build_chunk_graph(
         promote_motorway(m1, m2)
         promote_motorway(m2, b)
 
+    def promote_arterial(a: int, b: int) -> None:
+        add_edge(highway_edges, highway_edge_set, a, b)
+
+    def connect_arterial_through(side_a: str, side_b: str, lane_id: int, lane_target_t: float | None = None) -> None:
+        a = pick_side_anchor(side_a, lane_id=lane_id, target_t=lane_target_t)
+        b = pick_side_anchor(side_b, lane_id=lane_id, target_t=lane_target_t)
+        ax, ay = nodes[a]
+        bx, by = nodes[b]
+        dx = bx - ax
+        dy = by - ay
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-6:
+            return
+        nx, ny = -dy / seg_len, dx / seg_len
+        curve_rng = random.Random(stable_mix(global_seed, 969 + lane_id, cx, cy))
+        bend = curve_rng.uniform(-CHUNK_SIZE * 0.045, CHUNK_SIZE * 0.045)
+        mid = ensure_node(
+            nodes,
+            node_lookup,
+            (
+                clamp(ax + dx * 0.5 + nx * bend, x0 + 20.0, x1 - 20.0),
+                clamp(ay + dy * 0.5 + ny * bend, y0 + 20.0, y1 - 20.0),
+            ),
+        )
+        promote_arterial(a, mid)
+        promote_arterial(mid, b)
+
     # Hard continuity invariant: each chunk has a deterministic motorway that
     # enters and exits on opposite boundaries, producing through-corridors.
     primary_axis = stable_mix(global_seed, 942, macro_cx, macro_cy) % 2
@@ -483,7 +590,25 @@ def build_chunk_graph(
         promote_motorway(a, mid)
         promote_motorway(mid, b)
 
+    # Arterial backbone infill: deterministic through-corridors between motorways.
+    arterial_lane_count = 2 + (1 if core_t > 0.45 else 0) + (1 if core_t > 0.75 else 0)
+    if primary_axis == 0:
+        for i in range(arterial_lane_count):
+            lane_ta = 0.12 + 0.76 * ((stable_mix(global_seed, 960, 2, cx, i) % 1000) / 999.0)
+            connect_arterial_through("N", "S", 10 + i, lane_target_t=lane_ta)
+        lane_tb = 0.14 + 0.72 * ((stable_mix(global_seed, 961, 1, cy, 0) % 1000) / 999.0)
+        connect_arterial_through("W", "E", 20, lane_target_t=lane_tb)
+    else:
+        for i in range(arterial_lane_count):
+            lane_ta = 0.12 + 0.76 * ((stable_mix(global_seed, 960, 1, cy, i) % 1000) / 999.0)
+            connect_arterial_through("W", "E", 10 + i, lane_target_t=lane_ta)
+        lane_tb = 0.14 + 0.72 * ((stable_mix(global_seed, 961, 2, cx, 0) % 1000) / 999.0)
+        connect_arterial_through("N", "S", 20, lane_target_t=lane_tb)
+
     grid_weight, spacing, organic_curvature = sample_district_profile(global_seed, cx, cy)
+    grid_weight = clamp(grid_weight * (0.78 + 0.34 * core_t), 0.08, 0.92)
+    spacing *= 1.28 - 0.40 * core_t
+    organic_curvature = clamp(organic_curvature * (0.86 + 0.34 * (1.0 - core_t)), 0.20, 1.05)
     organic_weight = 1.0 - grid_weight
 
     degree: Dict[int, int] = {}
@@ -510,6 +635,17 @@ def build_chunk_graph(
     seg_bin_size = max(local_clearance * 2.0, spacing * 0.9)
     segment_bins: Dict[Tuple[int, int], Set[Edge]] = {}
     node_land: Dict[int, float] = {}
+    land_cache: Dict[Tuple[int, int], float] = {}
+    land_cell = 28.0
+
+    def get_land(x: float, y: float) -> float:
+        key = (int(round(x / land_cell)), int(round(y / land_cell)))
+        cached = land_cache.get(key)
+        if cached is not None:
+            return cached
+        value = sample_land_multiplier(global_seed, x, y, constraint_strength)
+        land_cache[key] = value
+        return value
 
     def segment_bin_coords(p1: Node, p2: Node) -> List[Tuple[int, int]]:
         min_xs = min(p1[0], p2[0]) - local_clearance
@@ -546,8 +682,9 @@ def build_chunk_graph(
             register_local_segment(edge)
 
     def try_add_local_edge(a: int, b: int, road_class: RoadClass = "residential") -> bool:
-        a_cap = 5 if a in access_indices else 4
-        b_cap = 5 if b in access_indices else 4
+        center_bonus = 1 if core_t > 0.62 else 0
+        a_cap = (5 if a in access_indices else 4) + center_bonus
+        b_cap = (5 if b in access_indices else 4) + center_bonus
         if local_degree.get(a, 0) >= a_cap or local_degree.get(b, 0) >= b_cap:
             return False
         if (a, b) in highway_edge_set or (b, a) in highway_edge_set:
@@ -558,11 +695,11 @@ def build_chunk_graph(
             return False
         a_land = node_land.get(a)
         if a_land is None:
-            a_land = sample_land_multiplier(global_seed, nodes[a][0], nodes[a][1])
+            a_land = get_land(nodes[a][0], nodes[a][1])
             node_land[a] = a_land
         b_land = node_land.get(b)
         if b_land is None:
-            b_land = sample_land_multiplier(global_seed, nodes[b][0], nodes[b][1])
+            b_land = get_land(nodes[b][0], nodes[b][1])
             node_land[b] = b_land
         land_weight = 0.5 * (a_land + b_land)
         if land_weight < 0.06:
@@ -574,6 +711,10 @@ def build_chunk_graph(
             return False
 
         a_pt, b_pt = nodes[a], nodes[b]
+        if edge_crosses_river(global_seed, a_pt, b_pt):
+            mid_x = (a_pt[0] + b_pt[0]) * 0.5
+            if road_class != "collector" or not is_bridge_band(global_seed, mid_x):
+                return False
         for c, d in candidate_local_segments(a_pt, b_pt):
             if a in (c, d) or b in (c, d):
                 continue
@@ -594,7 +735,9 @@ def build_chunk_graph(
 
     grid_nodes: List[int] = []
     seam_spacing_rng = random.Random(stable_mix(global_seed, 912))
-    local_spacing = seam_spacing_rng.uniform(31.0, 35.0) / math.sqrt(density_t)
+    # Keep lattice spacing seam-stable across chunk boundaries.
+    # Morphology variation is applied via keep/connectivity, not grid alignment.
+    local_spacing = seam_spacing_rng.uniform(31.0, 35.0) / math.sqrt(seam_density_t)
     min_x, min_y = x0 - local_spacing * 1.1, y0 - local_spacing * 1.1
     max_x, max_y = x1 + local_spacing * 1.1, y1 + local_spacing * 1.1
     line_jitter = local_spacing * 0.12
@@ -630,10 +773,52 @@ def build_chunk_graph(
             grid_idx[(ix, iy)] = idx
             grid_nodes.append(idx)
             if idx not in node_land:
-                node_land[idx] = sample_land_multiplier(global_seed, ptx, pty)
+                node_land[idx] = get_land(ptx, pty)
 
-    h_keep = clamp((0.78 + 0.12 * grid_weight) * (0.82 + 0.35 * density_t), 0.35, 0.985)
-    v_keep = clamp((0.78 + 0.12 * grid_weight) * (0.82 + 0.35 * density_t), 0.35, 0.985)
+    # Superblock-first local scaffold: add coarse collector spines first.
+    super_stride = max(4, min(7, int(round(6.2 - 2.0 * core_t))))
+    super_x_ix = [ix for ix, (kx, _) in enumerate(x_lines) if kx % super_stride == 0]
+    super_y_ix = [iy for iy, (ky, _) in enumerate(y_lines) if ky % super_stride == 0]
+    if not super_x_ix and x_lines:
+        super_x_ix = [len(x_lines) // 2]
+    if not super_y_ix and y_lines:
+        super_y_ix = [len(y_lines) // 2]
+
+    super_node_set: Set[int] = set()
+    for ix in super_x_ix:
+        for iy in range(len(y_lines) - 1):
+            a = grid_idx[(ix, iy)]
+            b = grid_idx[(ix, iy + 1)]
+            if try_add_local_edge(a, b, "collector"):
+                super_node_set.add(a)
+                super_node_set.add(b)
+    for iy in super_y_ix:
+        for ix in range(len(x_lines) - 1):
+            a = grid_idx[(ix, iy)]
+            b = grid_idx[(ix + 1, iy)]
+            if try_add_local_edge(a, b, "collector"):
+                super_node_set.add(a)
+                super_node_set.add(b)
+
+    super_nodes = list(super_node_set)
+    if super_nodes:
+        for access in list(access_indices):
+            nearest_super = sorted(super_nodes, key=lambda idx: math.dist(nodes[idx], nodes[access]))[:12]
+            for target in nearest_super:
+                if math.dist(nodes[access], nodes[target]) <= 300.0 and try_add_local_edge(access, target, "collector"):
+                    break
+
+    near_super_x: Set[int] = set()
+    for ix in super_x_ix:
+        near_super_x.update((ix - 1, ix, ix + 1))
+    near_super_y: Set[int] = set()
+    for iy in super_y_ix:
+        near_super_y.update((iy - 1, iy, iy + 1))
+
+    h_keep = clamp((0.78 + 0.12 * grid_weight) * (0.76 + 0.40 * density_t), 0.30, 0.99)
+    v_keep = clamp((0.78 + 0.12 * grid_weight) * (0.76 + 0.40 * density_t), 0.30, 0.99)
+    h_keep *= 0.82 + 0.28 * core_t
+    v_keep *= 0.82 + 0.28 * core_t
     diag_keep = 0.02 + 0.05 * (1.0 - grid_weight)
     for ix in range(len(x_lines)):
         for iy in range(len(y_lines)):
@@ -644,24 +829,29 @@ def build_chunk_graph(
             block_noise = cell_rng.random()
             h_local_keep = h_keep * (0.62 if block_noise > 0.82 else 1.0)
             v_local_keep = v_keep * (0.62 if block_noise < 0.18 else 1.0)
-            a_land = node_land.get(a, sample_land_multiplier(global_seed, nodes[a][0], nodes[a][1]))
+            a_land = node_land.get(a, get_land(nodes[a][0], nodes[a][1]))
             h_local_keep *= (0.35 + 0.65 * a_land)
             v_local_keep *= (0.35 + 0.65 * a_land)
+            if ix not in near_super_x and iy not in near_super_y:
+                h_local_keep *= 0.76
+                v_local_keep *= 0.76
 
             if ix + 1 < len(x_lines) and cell_rng.random() < h_local_keep:
-                try_add_local_edge(a, grid_idx[(ix + 1, iy)], "collector")
+                edge_class: RoadClass = "collector" if iy in super_y_ix and cell_rng.random() < 0.4 else "residential"
+                try_add_local_edge(a, grid_idx[(ix + 1, iy)], edge_class)
             if iy + 1 < len(y_lines) and cell_rng.random() < v_local_keep:
-                try_add_local_edge(a, grid_idx[(ix, iy + 1)], "collector")
-            if ix + 2 < len(x_lines) and cell_rng.random() < 0.08:
-                try_add_local_edge(a, grid_idx[(ix + 2, iy)], "collector")
-            if iy + 2 < len(y_lines) and cell_rng.random() < 0.08:
-                try_add_local_edge(a, grid_idx[(ix, iy + 2)], "collector")
+                edge_class = "collector" if ix in super_x_ix and cell_rng.random() < 0.4 else "residential"
+                try_add_local_edge(a, grid_idx[(ix, iy + 1)], edge_class)
+            if ix + 2 < len(x_lines) and cell_rng.random() < 0.04:
+                try_add_local_edge(a, grid_idx[(ix + 2, iy)], "collector" if iy in near_super_y else "residential")
+            if iy + 2 < len(y_lines) and cell_rng.random() < 0.04:
+                try_add_local_edge(a, grid_idx[(ix, iy + 2)], "collector" if ix in near_super_x else "residential")
             if ix + 1 < len(x_lines) and iy + 1 < len(y_lines) and cell_rng.random() < diag_keep:
                 try_add_local_edge(a, grid_idx[(ix + 1, iy + 1)])
             if ix + 1 < len(x_lines) and iy - 1 >= 0 and cell_rng.random() < diag_keep:
                 try_add_local_edge(a, grid_idx[(ix + 1, iy - 1)])
 
-    organic_paths = int((10 + organic_weight * 18) * (0.65 + 0.45 * density_t))
+    organic_paths = int((10 + organic_weight * 18) * (0.62 + 0.48 * density_t) * (0.75 + 0.55 * core_t))
     source_pool = list(grid_nodes)
     for _ in range(organic_paths):
         if source_pool and rng.random() < 0.85:
@@ -671,7 +861,7 @@ def build_chunk_graph(
             prev = ensure_node(nodes, node_lookup, start)
             source_pool.append(prev)
             if prev not in node_land:
-                node_land[prev] = sample_land_multiplier(global_seed, start[0], start[1])
+                node_land[prev] = get_land(start[0], start[1])
 
         heading = rng.uniform(0, math.tau)
         steps = rng.randint(4, 9)
@@ -685,7 +875,7 @@ def build_chunk_graph(
                 continue
             nxt = ensure_node(nodes, node_lookup, (nx, ny))
             if nxt not in node_land:
-                node_land[nxt] = sample_land_multiplier(global_seed, nx, ny)
+                node_land[nxt] = get_land(nx, ny)
             if try_add_local_edge(prev, nxt):
                 source_pool.append(nxt)
                 prev = nxt
@@ -695,7 +885,7 @@ def build_chunk_graph(
                 if math.dist(nodes[prev], nodes[probe]) < 34:
                     try_add_local_edge(prev, probe)
 
-    local_candidates = list(set(grid_nodes + source_pool))
+    local_candidates = list(set(grid_nodes + source_pool + super_nodes))
     for access in access_indices:
         if not local_candidates:
             break
@@ -754,6 +944,36 @@ def build_chunk_graph(
         target = min(local_hubs, key=lambda idx: math.dist(nodes[idx], nodes[b_idx]))
         if math.dist(nodes[b_idx], nodes[target]) < 320:
             try_add_local_edge(b_idx, target, "collector")
+
+    # Feeder enforcement: each meaningful local component should connect into
+    # the major network via at least one collector link.
+    highway_node_set = set(highway_nodes)
+    feeder_max_dist = (340.0 + 120.0 * clamp(local_density / 100.0, 0.4, 1.6)) * (0.86 + 0.32 * core_t)
+    for _ in range(3):
+        comps = local_components(local_edges)
+        changed = False
+        for comp in comps:
+            if comp & highway_node_set:
+                continue
+            if len(comp) < 10:
+                continue
+
+            sources = sorted(list(comp), key=lambda idx: (math.dist(nodes[idx], chunk_center), idx))
+            source_budget = sources[: min(24, len(sources))]
+            feeder_candidates: List[Tuple[float, int, int]] = []
+            for a in source_budget:
+                nearest_highways = sorted(highway_nodes, key=lambda b: (math.dist(nodes[a], nodes[b]), b))[:12]
+                for b in nearest_highways:
+                    d = math.dist(nodes[a], nodes[b])
+                    if d <= feeder_max_dist:
+                        feeder_candidates.append((d, a, b))
+            feeder_candidates.sort(key=lambda t: t[0])
+            for _, a, b in feeder_candidates[:64]:
+                if try_add_local_edge(a, b, "collector"):
+                    changed = True
+                    break
+        if not changed:
+            break
 
     for _ in range(8):
         comps = local_components(local_edges)
@@ -837,6 +1057,7 @@ def ensure_visible_chunks(
     circle_level: int,
     local_density: int,
     motorway_strength: int,
+    constraint_strength: int,
     width: int,
     height: int,
     zoom: float,
@@ -858,6 +1079,7 @@ def ensure_visible_chunks(
             circle_level,
             local_density,
             motorway_strength,
+            constraint_strength,
         )
     return visible
 

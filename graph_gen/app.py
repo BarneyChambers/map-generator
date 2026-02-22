@@ -13,6 +13,7 @@ from .config import (
     HEIGHT,
     MAX_ZOOM,
     MIN_ZOOM,
+    MAP_BG,
     POST_MOTION_BURST_FRAMES,
     POST_MOTION_CHUNK_BUDGET,
     POST_MOTION_SURFACE_BUDGET,
@@ -31,6 +32,7 @@ from .rendering import (
     draw_button,
     draw_graph,
     draw_input_box,
+    draw_land_overlay,
     draw_slider,
     draw_translucent_panel,
     slider_value_to_x,
@@ -85,13 +87,19 @@ def main() -> None:
     input_rect = pygame.Rect(210, 20, 180, 40)
     apply_rect = pygame.Rect(405, 20, 120, 40)
 
-    slider_panel_rect = pygame.Rect(16, UI_HEIGHT + 10, 300, 188)
+    slider_panel_rect = pygame.Rect(16, UI_HEIGHT + 10, 300, 238)
     slider_rects: Dict[str, pygame.Rect] = {
         "circles": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 50, 250, 6),
         "density": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 100, 250, 6),
         "motorway": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 150, 250, 6),
+        "constraint": pygame.Rect(slider_panel_rect.x + 20, slider_panel_rect.y + 200, 250, 6),
     }
-    slider_labels = {"circles": "Circles", "density": "Density", "motorway": "Motorway"}
+    slider_labels = {
+        "circles": "Circles",
+        "density": "Density",
+        "motorway": "Motorway",
+        "constraint": "Constraint",
+    }
 
     current_seed = 1
     input_text = str(current_seed)
@@ -103,7 +111,7 @@ def main() -> None:
     active_slider_key: Optional[str] = None
     last_mouse = (0, 0)
 
-    slider_values: Dict[str, int] = {"circles": 35, "density": 100, "motorway": 100}
+    slider_values: Dict[str, int] = {"circles": 35, "density": 100, "motorway": 100, "constraint": 100}
     staged_slider_values = dict(slider_values)
 
     chunk_cache: Dict[Tuple[int, int], ChunkData] = {}
@@ -136,6 +144,7 @@ def main() -> None:
             slider_values["circles"],
             slider_values["density"],
             slider_values["motorway"],
+            slider_values["constraint"],
         )
         chunk_cache[(cx, cy)] = chunk_data
         chunk_surface_cache[(cx, cy, current_surface_zoom_key)] = build_chunk_surface(chunk_data, (cx, cy), zoom)
@@ -302,6 +311,7 @@ def main() -> None:
                 slider_values["circles"],
                 slider_values["density"],
                 slider_values["motorway"],
+                slider_values["constraint"],
                 coord,
             ):
                 submitted += 1
@@ -329,6 +339,8 @@ def main() -> None:
         )
 
         screen.fill(BLACK)
+        screen.fill(MAP_BG)
+        draw_land_overlay(screen, current_seed, zoom, offset_x, offset_y)
         draw_graph(
             screen,
             chunk_cache,
@@ -348,8 +360,8 @@ def main() -> None:
             shown_val = staged_slider_values[key] if active_slider_key == key else slider_values[key]
             draw_slider(screen, small_font, rect, slider_labels[key], shown_val, active_slider_key == key)
 
-        hud_seed = font.render(f"Seed: {current_seed}", True, (255, 255, 255))
-        hud_hint = font.render("Drag to pan | Mouse wheel to zoom", True, (255, 255, 255))
+        hud_seed = font.render(f"Seed: {current_seed}", True, (40, 44, 50))
+        hud_hint = font.render("Drag to pan | Mouse wheel to zoom", True, (40, 44, 50))
         screen.blit(hud_seed, (540, 26))
         screen.blit(hud_hint, (760, 10))
 
@@ -363,7 +375,7 @@ def main() -> None:
             ]
             y = UI_HEIGHT + slider_panel_rect.height + 18
             for text in stats_text:
-                screen.blit(small_font.render(text, True, (220, 220, 220)), (16, y))
+                screen.blit(small_font.render(text, True, (60, 65, 72)), (16, y))
                 y += 20
 
             avg_stats = _avg_chunk_stats(chunk_cache, visible_chunks)
@@ -378,7 +390,7 @@ def main() -> None:
                     ),
                 ]
                 for text in chunk_text:
-                    screen.blit(small_font.render(text, True, (220, 220, 220)), (16, y))
+                    screen.blit(small_font.render(text, True, (60, 65, 72)), (16, y))
                     y += 20
 
         pygame.display.flip()
