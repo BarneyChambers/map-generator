@@ -31,11 +31,21 @@ def draw_road_segment(
     core_width: int,
     center_color: Tuple[int, int, int] | None = None,
     center_width: int = 0,
+    anti_alias_thin: bool = False,
 ) -> None:
-    pygame.draw.line(target, outer_color, start, end, outer_width)
-    pygame.draw.line(target, core_color, start, end, core_width)
+    if anti_alias_thin and outer_width <= 1:
+        pygame.draw.aaline(target, outer_color, start, end)
+    else:
+        pygame.draw.line(target, outer_color, start, end, outer_width)
+    if anti_alias_thin and core_width <= 1:
+        pygame.draw.aaline(target, core_color, start, end)
+    else:
+        pygame.draw.line(target, core_color, start, end, core_width)
     if center_color is not None and center_width > 0:
-        pygame.draw.line(target, center_color, start, end, center_width)
+        if anti_alias_thin and center_width <= 1:
+            pygame.draw.aaline(target, center_color, start, end)
+        else:
+            pygame.draw.line(target, center_color, start, end, center_width)
 
 
 def segment_outside_view(sx1: float, sy1: float, sx2: float, sy2: float) -> bool:
@@ -56,6 +66,24 @@ def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: flo
     chunk_surface = pygame.Surface((surf_w, surf_h), pygame.SRCALPHA)
     highway_outer, highway_core, highway_center, local_outer, local_core = road_widths(zoom)
 
+    for a, b in local_edges:
+        x1, y1 = nodes[a]
+        x2, y2 = nodes[b]
+        sx1 = (x1 - chunk_x) * zoom + pad
+        sy1 = (y1 - chunk_y) * zoom + pad
+        sx2 = (x2 - chunk_x) * zoom + pad
+        sy2 = (y2 - chunk_y) * zoom + pad
+        draw_road_segment(
+            chunk_surface,
+            (sx1, sy1),
+            (sx2, sy2),
+            LOCAL_CASING,
+            local_outer,
+            LOCAL_FILL,
+            local_core,
+            anti_alias_thin=True,
+        )
+
     for a, b in highway_edges:
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
@@ -73,23 +101,6 @@ def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: flo
             highway_core,
             HIGHWAY_CENTER,
             highway_center,
-        )
-
-    for a, b in local_edges:
-        x1, y1 = nodes[a]
-        x2, y2 = nodes[b]
-        sx1 = (x1 - chunk_x) * zoom + pad
-        sy1 = (y1 - chunk_y) * zoom + pad
-        sx2 = (x2 - chunk_x) * zoom + pad
-        sy2 = (y2 - chunk_y) * zoom + pad
-        draw_road_segment(
-            chunk_surface,
-            (sx1, sy1),
-            (sx2, sy2),
-            LOCAL_CASING,
-            local_outer,
-            LOCAL_FILL,
-            local_core,
         )
 
     return chunk_surface, pad
@@ -106,6 +117,22 @@ def draw_chunk_lines(
     nodes, highway_edges, local_edges = chunk_data
     highway_outer, highway_core, highway_center, local_outer, local_core = road_widths(zoom)
 
+    for a, b in local_edges:
+        x1, y1 = nodes[a]
+        x2, y2 = nodes[b]
+        sx1, sy1 = world_to_screen(x1, y1, zoom, offset_x, offset_y)
+        sx2, sy2 = world_to_screen(x2, y2, zoom, offset_x, offset_y)
+        draw_road_segment(
+            target,
+            (sx1, sy1),
+            (sx2, sy2),
+            LOCAL_CASING,
+            local_outer,
+            LOCAL_FILL,
+            local_core,
+            anti_alias_thin=True,
+        )
+
     for a, b in highway_edges:
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
@@ -121,21 +148,6 @@ def draw_chunk_lines(
             highway_core,
             HIGHWAY_CENTER,
             highway_center,
-        )
-
-    for a, b in local_edges:
-        x1, y1 = nodes[a]
-        x2, y2 = nodes[b]
-        sx1, sy1 = world_to_screen(x1, y1, zoom, offset_x, offset_y)
-        sx2, sy2 = world_to_screen(x2, y2, zoom, offset_x, offset_y)
-        draw_road_segment(
-            target,
-            (sx1, sy1),
-            (sx2, sy2),
-            LOCAL_CASING,
-            local_outer,
-            LOCAL_FILL,
-            local_core,
         )
 
 
@@ -231,8 +243,12 @@ def draw_slider(
     return handle
 
 
-def draw_translucent_panel(screen: pygame.Surface, rect: pygame.Rect) -> None:
+def draw_translucent_panel(
+    screen: pygame.Surface,
+    rect: pygame.Rect,
+    fill_rgba: Tuple[int, int, int, int] = (120, 120, 120, 110),
+) -> None:
     panel = pygame.Surface((rect.width, rect.height), pygame.SRCALPHA)
-    pygame.draw.rect(panel, (120, 120, 120, 110), panel.get_rect(), border_radius=10)
+    pygame.draw.rect(panel, fill_rgba, panel.get_rect(), border_radius=10)
     screen.blit(panel, rect.topleft)
     pygame.draw.rect(screen, WHITE, rect, width=1, border_radius=10)

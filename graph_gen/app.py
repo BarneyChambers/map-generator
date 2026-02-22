@@ -16,16 +16,22 @@ from .config import (
     POST_MOTION_BURST_FRAMES,
     POST_MOTION_CHUNK_BUDGET,
     POST_MOTION_SURFACE_BUDGET,
+    ENABLE_CHUNK_DEBUG_STATS,
+    ENABLE_SNAPSHOT_MODE,
     SHOW_PERF_HUD,
+    SNAPSHOT_CIRCLE_LEVEL,
+    SNAPSHOT_OFFSET_X,
+    SNAPSHOT_OFFSET_Y,
+    SNAPSHOT_SEED,
+    SNAPSHOT_ZOOM,
     SURFACE_BUDGET_IDLE,
     SURFACE_BUDGET_PANNING,
     SURFACE_BUDGET_SLIDING,
     UI_HEIGHT,
     WIDTH,
-    ZOOM_BUCKET_STEP,
     ChunkData,
 )
-from .generation import build_chunk_graph, get_visible_chunks, prune_far_chunks
+from .generation import build_chunk_graph, chunk_debug_stats, get_visible_chunks, prune_far_chunks
 from .geometry import chunk_coords_for_world, clamp, screen_to_world
 from .rendering import (
     build_chunk_surface,
@@ -57,16 +63,24 @@ def reset_world_view() -> Tuple[float, float, float]:
     return zoom, offset_x, offset_y
 
 
-def zoom_bucket(zoom: float) -> int:
-    return int(round(zoom / ZOOM_BUCKET_STEP))
-
-
 def _p95_ms(values: List[float]) -> float:
     if not values:
         return 0.0
     ordered = sorted(values)
     idx = int(0.95 * (len(ordered) - 1))
     return ordered[idx]
+
+
+def _avg_chunk_stats(
+    chunk_cache: Dict[Tuple[int, int], ChunkData],
+    visible_chunks: List[Tuple[int, int]],
+) -> Dict[str, float]:
+    stats_rows = [chunk_debug_stats(chunk_cache[coord]) for coord in visible_chunks if coord in chunk_cache]
+    if not stats_rows:
+        return {}
+    keys = stats_rows[0].keys()
+    count = float(len(stats_rows))
+    return {key: sum(row[key] for row in stats_rows) / count for key in keys}
 
 
 def main() -> None:
@@ -96,7 +110,8 @@ def main() -> None:
     chunk_surface_cache: Dict[Tuple[int, int, int], Tuple[pygame.Surface, int]] = {}
     circle_level = 100
     staged_circle_level = circle_level
-    current_zoom_bucket = zoom_bucket(zoom)
+    current_surface_zoom_key = 0
+    surface_zoom = zoom
     world_version = 0
     post_motion_burst = 0
     was_moving = False
@@ -107,17 +122,18 @@ def main() -> None:
     perf_stats = {"submitted": 0, "completed": 0, "visible": 0, "missing_chunks": 0, "missing_surfaces": 0}
 
     def reset_world_data() -> None:
-        nonlocal world_version, current_zoom_bucket
+        nonlocal world_version, current_surface_zoom_key, surface_zoom
         world_version += 1
         worker_pool.clear_tracking()
         chunk_cache.clear()
         chunk_surface_cache.clear()
-        current_zoom_bucket = zoom_bucket(zoom)
+        surface_zoom = zoom
+        current_surface_zoom_key += 1
         center_world = screen_to_world(WIDTH * 0.5, (HEIGHT + UI_HEIGHT) * 0.5, zoom, offset_x, offset_y)
         cx, cy = chunk_coords_for_world(center_world[0], center_world[1])
         chunk_data = build_chunk_graph(current_seed, cx, cy, circle_level)
         chunk_cache[(cx, cy)] = chunk_data
-        chunk_surface_cache[(cx, cy, current_zoom_bucket)] = build_chunk_surface(chunk_data, (cx, cy), zoom)
+        chunk_surface_cache[(cx, cy, current_surface_zoom_key)] = build_chunk_surface(chunk_data, (cx, cy), zoom)
 
     reset_world_data()
 
@@ -209,12 +225,10 @@ def main() -> None:
                 elif event.key == pygame.K_F3:
                     show_perf_hud = not show_perf_hud
 
-        new_zoom_bucket = zoom_bucket(zoom)
-        if new_zoom_bucket != current_zoom_bucket:
-            current_zoom_bucket = new_zoom_bucket
-            for key in list(chunk_surface_cache.keys()):
-                if abs(key[2] - current_zoom_bucket) > 2:
-                    del chunk_surface_cache[key]
+        if abs(zoom - surface_zoom) > 1e-12:
+            surface_zoom = zoom
+            current_surface_zoom_key += 1
+            chunk_surface_cache.clear()
 
         drag_active = left_pressed and (is_panning or pan_candidate)
         moving = drag_active or zoomed_this_frame
@@ -269,20 +283,20 @@ def main() -> None:
             coord = (key[0], key[1])
             if coord not in chunk_cache:
                 del chunk_surface_cache[key]
-            elif abs(key[2] - current_zoom_bucket) > 2:
-                del chunk_surface_cache[key]
 
         missing_surfaces = [
-            coord for coord in visible_chunks if coord in chunk_cache and (coord[0], coord[1], current_zoom_bucket) not in chunk_surface_cache
+            coord
+            for coord in visible_chunks
+            if coord in chunk_cache and (coord[0], coord[1], current_surface_zoom_key) not in chunk_surface_cache
         ]
         missing_surfaces.sort(key=lambda c: abs(c[0] - center_cx) + abs(c[1] - center_cy))
         for coord in missing_surfaces[:surface_budget]:
-            chunk_surface_cache[(coord[0], coord[1], current_zoom_bucket)] = build_chunk_surface(chunk_cache[coord], coord, zoom)
+            chunk_surface_cache[(coord[0], coord[1], current_surface_zoom_key)] = build_chunk_surface(chunk_cache[coord], coord, zoom)
 
         perf_stats["visible"] = len(visible_chunks)
         perf_stats["missing_chunks"] = len([c for c in visible_chunks if c not in chunk_cache])
         perf_stats["missing_surfaces"] = len(
-            [c for c in visible_chunks if c in chunk_cache and (c[0], c[1], current_zoom_bucket) not in chunk_surface_cache]
+            [c for c in visible_chunks if c in chunk_cache and (c[0], c[1], current_surface_zoom_key) not in chunk_surface_cache]
         )
 
         screen.fill(BLACK)
@@ -291,7 +305,7 @@ def main() -> None:
             chunk_cache,
             chunk_surface_cache,
             visible_chunks,
-            current_zoom_bucket,
+            current_surface_zoom_key,
             zoom,
             offset_x,
             offset_y,
@@ -314,7 +328,7 @@ def main() -> None:
             stats_text = [
                 f"vis:{perf_stats['visible']} miss_chunk:{perf_stats['missing_chunks']} miss_surf:{perf_stats['missing_surfaces']}",
                 f"submitted:{perf_stats['submitted']} completed:{perf_stats['completed']} inflight:{worker_pool.in_flight_count()}",
-                f"gen_ms avg:{avg_ms:.1f} p95:{p95_ms:.1f} zoom_bucket:{current_zoom_bucket}",
+                f"gen_ms avg:{avg_ms:.1f} p95:{p95_ms:.1f} zoom:{surface_zoom:.3f}",
             ]
             y = UI_HEIGHT + 95
             for text in stats_text:

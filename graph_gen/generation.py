@@ -120,6 +120,39 @@ def local_components(local_edges: List[Edge]) -> List[Set[int]]:
     return comps
 
 
+def chunk_debug_stats(chunk_data: ChunkData) -> Dict[str, int]:
+    nodes, highway_edges, local_edges = chunk_data
+    degree: Dict[int, int] = {}
+    for a, b in highway_edges:
+        degree[a] = degree.get(a, 0) + 1
+        degree[b] = degree.get(b, 0) + 1
+    for a, b in local_edges:
+        degree[a] = degree.get(a, 0) + 1
+        degree[b] = degree.get(b, 0) + 1
+
+    isolated_nodes = 0
+    dead_ends = 0
+    intersections = 0
+    for idx in range(len(nodes)):
+        d = degree.get(idx, 0)
+        if d == 0:
+            isolated_nodes += 1
+        elif d == 1:
+            dead_ends += 1
+        elif d >= 3:
+            intersections += 1
+
+    return {
+        "nodes": len(nodes),
+        "highway_edges": len(highway_edges),
+        "local_edges": len(local_edges),
+        "isolated_nodes": isolated_nodes,
+        "dead_ends": dead_ends,
+        "intersections": intersections,
+        "local_components": len(local_components(local_edges)),
+    }
+
+
 def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> ChunkData:
     rng = random.Random(stable_mix(global_seed, 99, cx, cy, circle_level))
     nodes: List[Node] = []
@@ -493,12 +526,14 @@ def prune_far_chunks(
     zoom: float,
     offset_x: float,
     offset_y: float,
+    keep_radius_min: int = 0,
 ) -> None:
     center_world = screen_to_world(width * 0.5, (UI_HEIGHT + height) * 0.5, zoom, offset_x, offset_y)
     center_cx, center_cy = chunk_coords_for_world(center_world[0], center_world[1])
+    keep_radius = max(MAX_CHUNK_RADIUS, keep_radius_min)
     to_delete: List[Tuple[int, int]] = []
     for cx, cy in chunk_cache:
-        if max(abs(cx - center_cx), abs(cy - center_cy)) > MAX_CHUNK_RADIUS:
+        if max(abs(cx - center_cx), abs(cy - center_cy)) > keep_radius:
             to_delete.append((cx, cy))
     for key in to_delete:
         del chunk_cache[key]
