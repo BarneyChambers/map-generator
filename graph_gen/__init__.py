@@ -1,0 +1,2 @@
+"""Graph generator package."""
+
