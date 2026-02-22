@@ -56,6 +56,19 @@ def segment_outside_view(sx1: float, sy1: float, sx2: float, sy2: float) -> bool
     return max_x < 0 or min_x > WIDTH or max_y < UI_HEIGHT or min_y > HEIGHT
 
 
+def should_draw_local_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoom: float) -> bool:
+    if zoom >= 0.65:
+        return True
+    x1, y1 = nodes[a]
+    x2, y2 = nodes[b]
+    screen_len = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 * zoom
+    if zoom < 0.3:
+        return screen_len >= 2.0
+    if zoom < 0.45:
+        return screen_len >= 1.4
+    return screen_len >= 1.0
+
+
 def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: float) -> Tuple[pygame.Surface, int]:
     nodes, highway_edges, local_edges = chunk_data
     chunk_x = coord[0] * CHUNK_SIZE
@@ -67,6 +80,8 @@ def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: flo
     highway_outer, highway_core, highway_center, local_outer, local_core = road_widths(zoom)
 
     for a, b in local_edges:
+        if not should_draw_local_edge(nodes, a, b, zoom):
+            continue
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
         sx1 = (x1 - chunk_x) * zoom + pad
@@ -118,6 +133,8 @@ def draw_chunk_lines(
     highway_outer, highway_core, highway_center, local_outer, local_core = road_widths(zoom)
 
     for a, b in local_edges:
+        if not should_draw_local_edge(nodes, a, b, zoom):
+            continue
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
         sx1, sy1 = world_to_screen(x1, y1, zoom, offset_x, offset_y)
