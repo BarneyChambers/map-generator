@@ -2,7 +2,7 @@ import math
 import random
 from typing import Dict, List, Set, Tuple
 
-from .config import CHUNK_SIZE, MAX_CHUNK_RADIUS, UI_HEIGHT, VISIBLE_PAD, ChunkData, DistrictProfile, Edge, Node
+from .config import CHUNK_SIZE, MAX_CHUNK_RADIUS, UI_HEIGHT, VISIBLE_PAD, ChunkData, ClassedEdge, DistrictProfile, Edge, Node, RoadClass
 from .geometry import (
     add_edge,
     chunk_coords_for_world,
@@ -150,10 +150,12 @@ def segment_min_distance(a1: Node, a2: Node, b1: Node, b2: Node) -> float:
 def chunk_debug_stats(chunk_data: ChunkData) -> Dict[str, int]:
     nodes, highway_edges, local_edges = chunk_data
     degree: Dict[int, int] = {}
-    for a, b in highway_edges:
+    for edge in highway_edges:
+        a, b = edge[0], edge[1]
         degree[a] = degree.get(a, 0) + 1
         degree[b] = degree.get(b, 0) + 1
-    for a, b in local_edges:
+    for edge in local_edges:
+        a, b = edge[0], edge[1]
         degree[a] = degree.get(a, 0) + 1
         degree[b] = degree.get(b, 0) + 1
 
@@ -176,192 +178,8 @@ def chunk_debug_stats(chunk_data: ChunkData) -> Dict[str, int]:
         "isolated_nodes": isolated_nodes,
         "dead_ends": dead_ends,
         "intersections": intersections,
-        "local_components": len(local_components(local_edges)),
+        "local_components": len(local_components([(edge[0], edge[1]) for edge in local_edges])),
     }
-
-
-def sample_local_points(
-    rng: random.Random,
-    min_x: float,
-    min_y: float,
-    max_x: float,
-    max_y: float,
-    spacing: float,
-    grid_weight: float,
-) -> List[Node]:
-    width = max_x - min_x
-    height = max_y - min_y
-    area = max(1.0, width * height)
-    density = 0.18 + 0.12 * grid_weight
-    target_count = int(area / max(1.0, spacing * spacing) * density)
-    target_count = max(180, min(1200, target_count))
-
-    min_dist = spacing * (0.48 + 0.14 * (1.0 - grid_weight))
-    min_dist_sq = min_dist * min_dist
-    cell_size = max(4.0, min_dist / math.sqrt(2.0))
-    bins: Dict[Tuple[int, int], List[Node]] = {}
-    points: List[Node] = []
-
-    def bin_key(px: float, py: float) -> Tuple[int, int]:
-        return int((px - min_x) // cell_size), int((py - min_y) // cell_size)
-
-    max_attempts = target_count * 18
-    for _ in range(max_attempts):
-        if len(points) >= target_count:
-            break
-        px = rng.uniform(min_x, max_x)
-        py = rng.uniform(min_y, max_y)
-        bx, by = bin_key(px, py)
-        ok = True
-        for nx in range(bx - 2, bx + 3):
-            for ny in range(by - 2, by + 3):
-                for ox, oy in bins.get((nx, ny), []):
-                    dx = ox - px
-                    dy = oy - py
-                    if dx * dx + dy * dy < min_dist_sq:
-                        ok = False
-                        break
-                if not ok:
-                    break
-            if not ok:
-                break
-        if not ok:
-            continue
-        point = (px, py)
-        points.append(point)
-        bins.setdefault((bx, by), []).append(point)
-
-    return points
-
-
-def connect_local_samples(
-    rng: random.Random,
-    nodes: List[Node],
-    sample_indices: List[int],
-    spacing: float,
-    grid_weight: float,
-    try_add_local_edge,
-) -> None:
-    if len(sample_indices) < 2:
-        return
-
-    radius = spacing * (2.2 + 0.4 * (1.0 - grid_weight))
-    radius_sq = radius * radius
-    cell_size = max(6.0, radius * 0.95)
-    bins: Dict[Tuple[int, int], List[int]] = {}
-    adjacency: Dict[int, Set[int]] = {}
-    degrees: Dict[int, int] = {}
-    max_degree = 3
-    min_degree = 1
-    min_len = spacing * 0.55
-
-    def bin_key(idx: int) -> Tuple[int, int]:
-        x, y = nodes[idx]
-        return int(x // cell_size), int(y // cell_size)
-
-    for idx in sample_indices:
-        bins.setdefault(bin_key(idx), []).append(idx)
-
-    def endpoint_ok(node: int, other: int) -> bool:
-        neigh = adjacency.get(node, set())
-        if not neigh:
-            return True
-        nx, ny = nodes[node]
-        ox, oy = nodes[other]
-        vx = ox - nx
-        vy = oy - ny
-        vlen = math.hypot(vx, vy)
-        if vlen < 1e-6:
-            return False
-        vx /= vlen
-        vy /= vlen
-        dots: List[float] = []
-        for n in neigh:
-            tx, ty = nodes[n]
-            ux = tx - nx
-            uy = ty - ny
-            ulen = math.hypot(ux, uy)
-            if ulen < 1e-6:
-                continue
-            ux /= ulen
-            uy /= ulen
-            dots.append(vx * ux + vy * uy)
-        if not dots:
-            return True
-        if len(dots) == 1:
-            return min(dots) < -0.35 or rng.random() < 0.18
-        if rng.random() > 0.08:
-            return False
-        return max(dots) < 0.7
-
-    shuffled = list(sample_indices)
-    rng.shuffle(shuffled)
-    for idx in shuffled:
-        if degrees.get(idx, 0) >= max_degree:
-            continue
-        x1, y1 = nodes[idx]
-        bx, by = bin_key(idx)
-        neighbors: List[Tuple[float, int]] = []
-        for nx in range(bx - 2, bx + 3):
-            for ny in range(by - 2, by + 3):
-                for other in bins.get((nx, ny), []):
-                    if other == idx:
-                        continue
-                    x2, y2 = nodes[other]
-                    dx = x2 - x1
-                    dy = y2 - y1
-                    d2 = dx * dx + dy * dy
-                    if d2 <= radius_sq:
-                        d = math.sqrt(d2)
-                        if d >= min_len:
-                            neighbors.append((d, other))
-        neighbors.sort(key=lambda t: t[0])
-        target_degree = 2 if rng.random() < 0.86 else 3
-        for _, other in neighbors[:12]:
-            if degrees.get(idx, 0) >= target_degree:
-                break
-            if degrees.get(other, 0) >= max_degree:
-                continue
-            if other in adjacency.get(idx, set()):
-                continue
-            if not endpoint_ok(idx, other) or not endpoint_ok(other, idx):
-                continue
-            if try_add_local_edge(idx, other):
-                adjacency.setdefault(idx, set()).add(other)
-                adjacency.setdefault(other, set()).add(idx)
-                degrees[idx] = degrees.get(idx, 0) + 1
-                degrees[other] = degrees.get(other, 0) + 1
-
-    for idx in sample_indices:
-        if degrees.get(idx, 0) >= min_degree:
-            continue
-        x1, y1 = nodes[idx]
-        nearest: List[Tuple[float, int]] = []
-        bx, by = bin_key(idx)
-        for nx in range(bx - 2, bx + 3):
-            for ny in range(by - 2, by + 3):
-                for other in bins.get((nx, ny), []):
-                    if other == idx:
-                        continue
-                    x2, y2 = nodes[other]
-                    d = math.dist((x1, y1), (x2, y2))
-                    if d <= radius * 1.7:
-                        nearest.append((d, other))
-        nearest.sort(key=lambda t: t[0])
-        for _, other in nearest[:8]:
-            if degrees.get(other, 0) >= max_degree:
-                continue
-            if other in adjacency.get(idx, set()):
-                continue
-            if not endpoint_ok(idx, other):
-                continue
-            if try_add_local_edge(idx, other):
-                adjacency.setdefault(idx, set()).add(other)
-                adjacency.setdefault(other, set()).add(idx)
-                degrees[idx] = degrees.get(idx, 0) + 1
-                degrees[other] = degrees.get(other, 0) + 1
-                if degrees[idx] >= min_degree:
-                    break
 
 
 def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> ChunkData:
@@ -373,7 +191,8 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
     local_edges: List[Edge] = []
     highway_edge_set: Set[Edge] = set()
     local_edge_set: Set[Edge] = set()
-    local_degree: Dict[int, int] = {}
+    motorway_edge_set: Set[Edge] = set()
+    local_edge_class: Dict[Edge, RoadClass] = {}
 
     x0 = cx * CHUNK_SIZE
     y0 = cy * CHUNK_SIZE
@@ -385,8 +204,8 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
         nodes,
         node_lookup,
         (
-            rng.uniform(x0 + CHUNK_SIZE * 0.3, x0 + CHUNK_SIZE * 0.7),
-            rng.uniform(y0 + CHUNK_SIZE * 0.3, y0 + CHUNK_SIZE * 0.7),
+            rng.uniform(x0 + CHUNK_SIZE * 0.35, x0 + CHUNK_SIZE * 0.65),
+            rng.uniform(y0 + CHUNK_SIZE * 0.35, y0 + CHUNK_SIZE * 0.65),
         ),
     )
 
@@ -394,54 +213,131 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
     for point in get_chunk_boundary_points(global_seed, cx, cy):
         boundary_indices.append(ensure_node(nodes, node_lookup, point))
 
-    arterials = rng.randint(5, 8)
-    branch_endpoints: List[int] = []
-    for i in range(arterials):
-        angle = (2.0 * math.pi * i / arterials) + rng.uniform(-0.25, 0.25)
-        steps = rng.randint(4, 7)
-        prev_idx = center_idx
-        x, y = nodes[center_idx]
-        for _ in range(steps):
-            seg_length = rng.uniform(65, 125)
-            theta = angle + rng.uniform(-0.22, 0.22)
-            x = clamp(x + math.cos(theta) * seg_length, x0 + safe_pad, x1 - safe_pad)
-            y = clamp(y + math.sin(theta) * seg_length, y0 + safe_pad, y1 - safe_pad)
-            if math.dist(nodes[prev_idx], (x, y)) < 18:
-                continue
-            new_idx = ensure_node(nodes, node_lookup, (x, y))
-            add_edge(highway_edges, highway_edge_set, prev_idx, new_idx)
-            prev_idx = new_idx
-        branch_endpoints.append(prev_idx)
+    # Major roads as corridor backbones (not center-fan spokes).
+    major_nodes: List[int] = [center_idx]
+    boundary_count = len(boundary_indices)
+    trunk_count = max(3, min(5, boundary_count // 2))
+    motorway_target = 1 + (stable_mix(global_seed, 881, cx, cy) % 2)
+    for i in range(trunk_count):
+        start = boundary_indices[(i * 2) % boundary_count]
+        opposite_shift = (boundary_count // 2) + rng.randint(-1, 1)
+        end = boundary_indices[(i * 2 + opposite_shift) % boundary_count]
+        if start == end:
+            continue
+
+        sx, sy = nodes[start]
+        ex, ey = nodes[end]
+        mx = clamp((sx + ex) * 0.5 + rng.uniform(-CHUNK_SIZE * 0.18, CHUNK_SIZE * 0.18), x0 + safe_pad, x1 - safe_pad)
+        my = clamp((sy + ey) * 0.5 + rng.uniform(-CHUNK_SIZE * 0.18, CHUNK_SIZE * 0.18), y0 + safe_pad, y1 - safe_pad)
+        mid = ensure_node(nodes, node_lookup, (mx, my))
+        is_motorway_trunk = i < motorway_target
+        if math.dist(nodes[start], nodes[mid]) >= 32:
+            if add_edge(highway_edges, highway_edge_set, start, mid) and is_motorway_trunk:
+                edge = (start, mid) if start < mid else (mid, start)
+                motorway_edge_set.add(edge)
+        if math.dist(nodes[mid], nodes[end]) >= 32:
+            if add_edge(highway_edges, highway_edge_set, mid, end) and is_motorway_trunk:
+                edge = (mid, end) if mid < end else (end, mid)
+                motorway_edge_set.add(edge)
+        major_nodes.extend([start, mid, end])
+
+    major_unique = list(set(major_nodes))
+    for _ in range(rng.randint(1, 3)):
+        if len(major_unique) < 2:
+            break
+        a, b = rng.sample(major_unique, 2)
+        d = math.dist(nodes[a], nodes[b])
+        if d < 180 or d > 520:
+            continue
+        kx = clamp((nodes[a][0] + nodes[b][0]) * 0.5 + rng.uniform(-60, 60), x0 + safe_pad, x1 - safe_pad)
+        ky = clamp((nodes[a][1] + nodes[b][1]) * 0.5 + rng.uniform(-60, 60), y0 + safe_pad, y1 - safe_pad)
+        kink = ensure_node(nodes, node_lookup, (kx, ky))
+        add_edge(highway_edges, highway_edge_set, a, kink)
+        add_edge(highway_edges, highway_edge_set, kink, b)
 
     circle_factor = clamp(circle_level / 100.0, 0.0, 1.0)
     max_rings = 2 if circle_factor >= 0.7 else (1 if circle_factor >= 0.2 else 0)
     ring_count = 0
     if max_rings > 0 and rng.random() < circle_factor:
         ring_count = rng.randint(1, max_rings)
-    center_x, center_y = nodes[center_idx]
+
+    ring_center_seed = center_idx if not major_unique else rng.choice(major_unique)
+    center_x, center_y = nodes[ring_center_seed]
     ring_nodes_by_ring: List[List[int]] = []
     for r in range(ring_count):
         radius = rng.uniform(150 + r * 80, 230 + r * 90)
         segments = rng.randint(10, 16)
         ring_indices: List[int] = []
         for j in range(segments):
-            theta = (2.0 * math.pi * j / segments) + rng.uniform(-0.10, 0.10)
+            theta = (2.0 * math.pi * j / segments) + rng.uniform(-0.08, 0.08)
             x = clamp(center_x + math.cos(theta) * radius, x0 + safe_pad, x1 - safe_pad)
             y = clamp(center_y + math.sin(theta) * radius, y0 + safe_pad, y1 - safe_pad)
             ring_indices.append(ensure_node(nodes, node_lookup, (x, y)))
         for j in range(segments):
-            add_edge(highway_edges, highway_edge_set, ring_indices[j], ring_indices[(j + 1) % segments])
+            a = ring_indices[j]
+            b = ring_indices[(j + 1) % segments]
+            if add_edge(highway_edges, highway_edge_set, a, b):
+                edge = (a, b) if a < b else (b, a)
+                motorway_edge_set.add(edge)
         ring_nodes_by_ring.append(ring_indices)
 
-    interior_candidates = [center_idx] + branch_endpoints
+    interior_candidates = major_unique if major_unique else [center_idx]
     for b_idx in boundary_indices:
-        if rng.random() < 0.85:
+        if b_idx in interior_candidates:
+            continue
+        if rng.random() < 0.6:
             target = min(interior_candidates, key=lambda idx: math.dist(nodes[idx], nodes[b_idx]))
             mid_x = clamp((nodes[b_idx][0] + nodes[target][0]) * 0.5 + rng.uniform(-40, 40), x0 + 20, x1 - 20)
             mid_y = clamp((nodes[b_idx][1] + nodes[target][1]) * 0.5 + rng.uniform(-40, 40), y0 + 20, y1 - 20)
             mid_idx = ensure_node(nodes, node_lookup, (mid_x, mid_y))
             add_edge(highway_edges, highway_edge_set, b_idx, mid_idx)
             add_edge(highway_edges, highway_edge_set, mid_idx, target)
+
+    # Ensure each motorway ring connects into broader highway corridors.
+    for ring_nodes in ring_nodes_by_ring:
+        if not ring_nodes:
+            continue
+        ring_set = set(ring_nodes)
+        outer_candidates = [idx for idx in interior_candidates + boundary_indices if idx not in ring_set]
+        if not outer_candidates:
+            continue
+        gate_stride = max(1, len(ring_nodes) // 3)
+        linked = 0
+        for gate in ring_nodes[::gate_stride]:
+            near_targets = sorted(outer_candidates, key=lambda idx: math.dist(nodes[idx], nodes[gate]))[:10]
+            for target in near_targets:
+                dist = math.dist(nodes[gate], nodes[target])
+                if dist < CHUNK_SIZE * 0.10 or dist > CHUNK_SIZE * 0.46:
+                    continue
+                # Prefer highway exits that run outward from ring center.
+                gx, gy = nodes[gate]
+                tx, ty = nodes[target]
+                cxr = sum(nodes[n][0] for n in ring_nodes) / len(ring_nodes)
+                cyr = sum(nodes[n][1] for n in ring_nodes) / len(ring_nodes)
+                rvx, rvy = gx - cxr, gy - cyr
+                tvx, tvy = tx - gx, ty - gy
+                if (rvx * tvx + rvy * tvy) <= 0:
+                    continue
+                if add_edge(highway_edges, highway_edge_set, gate, target):
+                    edge = (gate, target) if gate < target else (target, gate)
+                    motorway_edge_set.add(edge)
+                    linked += 1
+                    break
+            if linked >= 2:
+                break
+
+    # Force every boundary highway anchor to join a major corridor.
+    degree_now: Dict[int, int] = {}
+    for a, b in highway_edges:
+        degree_now[a] = degree_now.get(a, 0) + 1
+        degree_now[b] = degree_now.get(b, 0) + 1
+    for b_idx in boundary_indices:
+        if degree_now.get(b_idx, 0) > 0:
+            continue
+        target = min(interior_candidates, key=lambda idx: math.dist(nodes[idx], nodes[b_idx]))
+        if add_edge(highway_edges, highway_edge_set, b_idx, target):
+            degree_now[b_idx] = 1
+            degree_now[target] = degree_now.get(target, 0) + 1
 
     grid_weight, spacing, organic_curvature = sample_district_profile(global_seed, cx, cy)
     organic_weight = 1.0 - grid_weight
@@ -454,24 +350,19 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
     candidates = []
     for idx in highway_nodes:
         x, y = nodes[idx]
-        if x0 + safe_pad < x < x1 - safe_pad and y0 + safe_pad < y < y1 - safe_pad:
+        if x0 + safe_pad < x < x1 - safe_pad and y0 + safe_pad < y < y1 - safe_pad and degree.get(idx, 0) <= 3:
             candidates.append(idx)
     rng.shuffle(candidates)
-    # Keep a modest number of local<->highway anchors; too many creates
-    # unnatural spoke fans near major hubs.
-    access_target = max(4, min(12, int(len(candidates) * (0.22 + 0.18 * organic_weight))))
+    access_target = max(3, min(8, int(2 + len(candidates) * (0.16 + 0.08 * organic_weight))))
     access_indices = set(candidates[:access_target]) if candidates else {center_idx}
-    # Every ring gets deterministic gate nodes so local streets can cross ring
-    # boundaries and populate the interior.
     for ring_nodes in ring_nodes_by_ring:
         if not ring_nodes:
             continue
-        gate_count = min(4, max(2, len(ring_nodes) // 5))
-        stride = max(1, len(ring_nodes) // gate_count)
-        for i in range(0, len(ring_nodes), stride):
-            access_indices.add(ring_nodes[i])
+        stride = max(1, len(ring_nodes) // 3)
+        access_indices.update(ring_nodes[::stride][:3])
 
     local_clearance = max(6.0, spacing * 0.32)
+    local_degree: Dict[int, int] = {}
     seg_bin_size = max(local_clearance * 2.0, spacing * 0.9)
     segment_bins: Dict[Tuple[int, int], Set[Edge]] = {}
 
@@ -499,39 +390,31 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
                     candidates.add(edge)
         return candidates
 
-    def rebuild_local_indexes() -> None:
+    def rebuild_local_degree() -> None:
         local_degree.clear()
         segment_bins.clear()
-        for c, d in local_edges:
-            local_degree[c] = local_degree.get(c, 0) + 1
-            local_degree[d] = local_degree.get(d, 0) + 1
-            register_local_segment((c, d))
+        for u, v in local_edges:
+            edge = (u, v) if u < v else (v, u)
+            local_edge_class.setdefault(edge, "residential")
+            local_degree[u] = local_degree.get(u, 0) + 1
+            local_degree[v] = local_degree.get(v, 0) + 1
+            register_local_segment(edge)
 
-    def try_add_local_edge(a: int, b: int) -> bool:
-        a_is_access = a in access_indices
-        b_is_access = b in access_indices
-        a_cap = 5 if a_is_access else 4
-        b_cap = 5 if b_is_access else 4
+    def try_add_local_edge(a: int, b: int, road_class: RoadClass = "residential") -> bool:
+        a_cap = 5 if a in access_indices else 4
+        b_cap = 5 if b in access_indices else 4
         if local_degree.get(a, 0) >= a_cap or local_degree.get(b, 0) >= b_cap:
-            return False
-        # Deterministic seam ownership: for access connectors, ownership follows
-        # the highway/access endpoint; otherwise use midpoint ownership.
-        if a_is_access and not b_is_access:
-            owner_x, owner_y = nodes[a]
-        elif b_is_access and not a_is_access:
-            owner_x, owner_y = nodes[b]
-        else:
-            owner_x = (nodes[a][0] + nodes[b][0]) * 0.5
-            owner_y = (nodes[a][1] + nodes[b][1]) * 0.5
-        owner_cx = math.floor(owner_x / CHUNK_SIZE)
-        owner_cy = math.floor(owner_y / CHUNK_SIZE)
-        if owner_cx != cx or owner_cy != cy:
             return False
         if (a, b) in highway_edge_set or (b, a) in highway_edge_set:
             return False
         if (a, b) in local_edge_set or (b, a) in local_edge_set:
             return False
-        # Prevent white-road overlaps/crossings unless they meet at a shared node.
+        if math.dist(nodes[a], nodes[b]) < max(10.0, spacing * 0.42):
+            return False
+        allow_access = (a in access_indices or b in access_indices) and math.dist(nodes[a], nodes[b]) <= 220.0
+        if not allow_access and crosses_highway(nodes, a, b, highway_edges, access_indices):
+            return False
+
         a_pt, b_pt = nodes[a], nodes[b]
         for c, d in candidate_local_segments(a_pt, b_pt):
             if a in (c, d) or b in (c, d):
@@ -541,22 +424,19 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
                 return False
             if segment_min_distance(a_pt, b_pt, c_pt, d_pt) < local_clearance:
                 return False
-        # Short access connectors are explicit local<->highway ramps and should
-        # not be rejected by generic highway crossing checks.
-        allow_access_connector = (a_is_access or b_is_access) and math.dist(nodes[a], nodes[b]) <= 260.0
-        if not allow_access_connector and crosses_highway(nodes, a, b, highway_edges, access_indices):
-            return False
+
         if not add_edge(local_edges, local_edge_set, a, b):
             return False
         edge = (a, b) if a < b else (b, a)
+        local_edge_class[edge] = road_class
         local_degree[a] = local_degree.get(a, 0) + 1
         local_degree[b] = local_degree.get(b, 0) + 1
         register_local_segment(edge)
         return True
 
-    # Rebuild local roads as a broken orthogonal grid.
-    local_nodes: List[int] = []
-    local_spacing = spacing * (1.45 + 0.35 * (1.0 - grid_weight))
+    grid_nodes: List[int] = []
+    seam_spacing_rng = random.Random(stable_mix(global_seed, 912))
+    local_spacing = seam_spacing_rng.uniform(31.0, 35.0)
     min_x, min_y = x0 - local_spacing * 1.1, y0 - local_spacing * 1.1
     max_x, max_y = x1 + local_spacing * 1.1, y1 + local_spacing * 1.1
     line_jitter = local_spacing * 0.12
@@ -570,83 +450,99 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
     ky_max = math.ceil((max_y + line_jitter) / local_spacing) + 1
 
     for kx in range(kx_min, kx_max + 1):
-        line_rng = random.Random(stable_mix(global_seed, 613, kx))
-        x = kx * local_spacing + line_rng.uniform(-line_jitter, line_jitter)
-        if min_x <= x <= max_x:
-            x_lines.append((kx, x))
+        line_rng = random.Random(stable_mix(global_seed, 913, kx))
+        px = kx * local_spacing + line_rng.uniform(-line_jitter, line_jitter)
+        if min_x <= px <= max_x:
+            x_lines.append((kx, px))
     for ky in range(ky_min, ky_max + 1):
-        line_rng = random.Random(stable_mix(global_seed, 614, ky))
-        y = ky * local_spacing + line_rng.uniform(-line_jitter, line_jitter)
-        if min_y <= y <= max_y:
-            y_lines.append((ky, y))
+        line_rng = random.Random(stable_mix(global_seed, 914, ky))
+        py = ky * local_spacing + line_rng.uniform(-line_jitter, line_jitter)
+        if min_y <= py <= max_y:
+            y_lines.append((ky, py))
     x_lines.sort(key=lambda t: t[1])
     y_lines.sort(key=lambda t: t[1])
 
     grid_idx: Dict[Tuple[int, int], int] = {}
     for ix, (kx, base_x) in enumerate(x_lines):
         for iy, (ky, base_y) in enumerate(y_lines):
-            node_rng = random.Random(stable_mix(global_seed, 615, kx, ky))
-            px = clamp(base_x + node_rng.uniform(-node_jitter, node_jitter), min_x, max_x)
-            py = clamp(base_y + node_rng.uniform(-node_jitter, node_jitter), min_y, max_y)
-            idx = ensure_node(nodes, node_lookup, (px, py))
+            node_rng = random.Random(stable_mix(global_seed, 915, kx, ky))
+            ptx = clamp(base_x + node_rng.uniform(-node_jitter, node_jitter), min_x, max_x)
+            pty = clamp(base_y + node_rng.uniform(-node_jitter, node_jitter), min_y, max_y)
+            idx = ensure_node(nodes, node_lookup, (ptx, pty))
             grid_idx[(ix, iy)] = idx
-            local_nodes.append(idx)
+            grid_nodes.append(idx)
 
-    h_keep = 0.8 + 0.08 * grid_weight
-    v_keep = 0.8 + 0.1 * grid_weight
-    diag_keep = 0.035 + 0.05 * (1.0 - grid_weight)
+    h_keep = 0.78 + 0.12 * grid_weight
+    v_keep = 0.78 + 0.12 * grid_weight
+    diag_keep = 0.02 + 0.05 * (1.0 - grid_weight)
     for ix in range(len(x_lines)):
         for iy in range(len(y_lines)):
             a = grid_idx[(ix, iy)]
             kx = x_lines[ix][0]
             ky = y_lines[iy][0]
-            cell_rng = random.Random(stable_mix(global_seed, 616, kx, ky))
-            ax, ay = nodes[a]
-            density_mod = 0.78 + 0.32 * (
-                0.5 + 0.5 * math.sin(ax * 0.0023 + math.cos(ay * 0.0017 + global_seed * 0.031))
-            )
-            h_local_keep = clamp(h_keep * density_mod, 0.35, 0.98)
-            v_local_keep = clamp(v_keep * density_mod, 0.35, 0.98)
-            superblock_noise = 0.5 + 0.5 * math.sin(kx * 0.73 + ky * 0.59 + global_seed * 0.013)
-            if superblock_noise > 0.72:
-                h_local_keep *= 0.58
-            elif superblock_noise < 0.28:
-                v_local_keep *= 0.58
+            cell_rng = random.Random(stable_mix(global_seed, 916, kx, ky))
+            block_noise = cell_rng.random()
+            h_local_keep = h_keep * (0.62 if block_noise > 0.82 else 1.0)
+            v_local_keep = v_keep * (0.62 if block_noise < 0.18 else 1.0)
 
             if ix + 1 < len(x_lines) and cell_rng.random() < h_local_keep:
-                try_add_local_edge(a, grid_idx[(ix + 1, iy)])
+                try_add_local_edge(a, grid_idx[(ix + 1, iy)], "collector")
             if iy + 1 < len(y_lines) and cell_rng.random() < v_local_keep:
-                try_add_local_edge(a, grid_idx[(ix, iy + 1)])
+                try_add_local_edge(a, grid_idx[(ix, iy + 1)], "collector")
             if ix + 2 < len(x_lines) and cell_rng.random() < 0.08:
-                try_add_local_edge(a, grid_idx[(ix + 2, iy)])
+                try_add_local_edge(a, grid_idx[(ix + 2, iy)], "collector")
             if iy + 2 < len(y_lines) and cell_rng.random() < 0.08:
-                try_add_local_edge(a, grid_idx[(ix, iy + 2)])
+                try_add_local_edge(a, grid_idx[(ix, iy + 2)], "collector")
             if ix + 1 < len(x_lines) and iy + 1 < len(y_lines) and cell_rng.random() < diag_keep:
                 try_add_local_edge(a, grid_idx[(ix + 1, iy + 1)])
             if ix + 1 < len(x_lines) and iy - 1 >= 0 and cell_rng.random() < diag_keep:
                 try_add_local_edge(a, grid_idx[(ix + 1, iy - 1)])
 
-    local_candidates = list(set(local_nodes))
-    if local_candidates and access_indices:
-        ramp_sources = list(access_indices)
-        rng.shuffle(ramp_sources)
-        ramp_budget = max(8, min(18, len(ramp_sources)))
-        ramp_counts: Dict[int, int] = {}
-        for access in ramp_sources[:ramp_budget]:
-            near = sorted(local_candidates, key=lambda idx: math.dist(nodes[idx], nodes[access]))[:8]
-            for target in near:
-                if target == access:
-                    continue
-                if math.dist(nodes[access], nodes[target]) > 260:
-                    continue
-                if ramp_counts.get(access, 0) >= 2:
-                    break
-                if try_add_local_edge(access, target):
-                    ramp_counts[access] = ramp_counts.get(access, 0) + 1
+    organic_paths = int(10 + organic_weight * 18)
+    source_pool = list(grid_nodes)
+    for _ in range(organic_paths):
+        if source_pool and rng.random() < 0.85:
+            prev = rng.choice(source_pool)
+        else:
+            start = (rng.uniform(min_x, max_x), rng.uniform(min_y, max_y))
+            prev = ensure_node(nodes, node_lookup, start)
+            source_pool.append(prev)
 
-    # Fill ring interiors with a denser deterministic sub-grid so major
-    # ring roads feel like enclosing large urban districts, not sparse islands.
-    for ring_i, ring_nodes in enumerate(ring_nodes_by_ring):
+        heading = rng.uniform(0, math.tau)
+        steps = rng.randint(4, 9)
+        for _ in range(steps):
+            length = rng.uniform(10, 24)
+            heading += rng.uniform(-organic_curvature, organic_curvature)
+            px, py = nodes[prev]
+            nx = clamp(px + math.cos(heading) * length, min_x, max_x)
+            ny = clamp(py + math.sin(heading) * length, min_y, max_y)
+            if math.dist((px, py), (nx, ny)) < 8:
+                continue
+            nxt = ensure_node(nodes, node_lookup, (nx, ny))
+            if try_add_local_edge(prev, nxt):
+                source_pool.append(nxt)
+                prev = nxt
+
+            if grid_nodes and rng.random() < 0.24:
+                probe = rng.choice(grid_nodes)
+                if math.dist(nodes[prev], nodes[probe]) < 34:
+                    try_add_local_edge(prev, probe)
+
+    local_candidates = list(set(grid_nodes + source_pool))
+    for access in access_indices:
+        if not local_candidates:
+            break
+        nearest = sorted(local_candidates, key=lambda idx: math.dist(nodes[idx], nodes[access]))[:6]
+        for target in nearest:
+            if target == access:
+                continue
+            if math.dist(nodes[access], nodes[target]) > 220:
+                continue
+            if try_add_local_edge(access, target, "collector"):
+                break
+
+    # Fill ring interiors with dense orthogonal streets.
+    for ring_nodes in ring_nodes_by_ring:
         if len(ring_nodes) < 6:
             continue
         ring_cx = sum(nodes[n][0] for n in ring_nodes) / len(ring_nodes)
@@ -657,72 +553,42 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
         for ix in range(len(x_lines)):
             for iy in range(len(y_lines)):
                 idx = grid_idx[(ix, iy)]
-                if math.dist(nodes[idx], (ring_cx, ring_cy)) < ring_radius * 0.72:
+                if math.dist(nodes[idx], (ring_cx, ring_cy)) < ring_radius * 0.76:
                     interior_cells.append((ix, iy))
 
         interior_set = set(interior_cells)
+        interior_nodes: List[int] = []
         for ix, iy in interior_cells:
             a = grid_idx[(ix, iy)]
-            if (ix + 1, iy) in grid_idx and (ix + 1, iy) in interior_set and rng.random() < 0.92:
-                try_add_local_edge(a, grid_idx[(ix + 1, iy)])
-            if (ix, iy + 1) in grid_idx and (ix, iy + 1) in interior_set and rng.random() < 0.92:
-                try_add_local_edge(a, grid_idx[(ix, iy + 1)])
-            if (ix + 1, iy + 1) in grid_idx and (ix + 1, iy + 1) in interior_set and rng.random() < 0.08:
+            interior_nodes.append(a)
+            if (ix + 1, iy) in interior_set and rng.random() < 0.92:
+                try_add_local_edge(a, grid_idx[(ix + 1, iy)], "collector")
+            if (ix, iy + 1) in interior_set and rng.random() < 0.92:
+                try_add_local_edge(a, grid_idx[(ix, iy + 1)], "collector")
+            if (ix + 1, iy + 1) in interior_set and rng.random() < 0.06:
                 try_add_local_edge(a, grid_idx[(ix + 1, iy + 1)])
-
-        interior_nodes = [grid_idx[cell] for cell in interior_cells]
-        inner_spacing = max(14.0, local_spacing * 0.68)
-        inner_idx: Dict[Tuple[int, int], int] = {}
-        gx_min = math.floor((ring_cx - ring_radius * 0.78) / inner_spacing)
-        gx_max = math.ceil((ring_cx + ring_radius * 0.78) / inner_spacing)
-        gy_min = math.floor((ring_cy - ring_radius * 0.78) / inner_spacing)
-        gy_max = math.ceil((ring_cy + ring_radius * 0.78) / inner_spacing)
-        for gx in range(gx_min, gx_max + 1):
-            for gy in range(gy_min, gy_max + 1):
-                prng = random.Random(stable_mix(global_seed, 618, ring_i, gx, gy))
-                px = gx * inner_spacing + prng.uniform(-inner_spacing * 0.16, inner_spacing * 0.16)
-                py = gy * inner_spacing + prng.uniform(-inner_spacing * 0.16, inner_spacing * 0.16)
-                if math.dist((px, py), (ring_cx, ring_cy)) > ring_radius * 0.8:
-                    continue
-                idx = ensure_node(nodes, node_lookup, (px, py))
-                inner_idx[(gx, gy)] = idx
-                interior_nodes.append(idx)
-                local_candidates.append(idx)
-
-        for (gx, gy), a in inner_idx.items():
-            if (gx + 1, gy) in inner_idx and rng.random() < 0.95:
-                try_add_local_edge(a, inner_idx[(gx + 1, gy)])
-            if (gx, gy + 1) in inner_idx and rng.random() < 0.95:
-                try_add_local_edge(a, inner_idx[(gx, gy + 1)])
-            if (gx + 1, gy + 1) in inner_idx and rng.random() < 0.12:
-                try_add_local_edge(a, inner_idx[(gx + 1, gy + 1)])
-            if (gx + 1, gy - 1) in inner_idx and rng.random() < 0.12:
-                try_add_local_edge(a, inner_idx[(gx + 1, gy - 1)])
 
         if interior_nodes:
             gate_stride = max(1, len(ring_nodes) // 4)
             for gate in ring_nodes[::gate_stride][:4]:
                 target = min(interior_nodes, key=lambda idx: math.dist(nodes[idx], nodes[gate]))
-                if math.dist(nodes[gate], nodes[target]) <= ring_radius * 0.82:
-                    try_add_local_edge(gate, target)
+                if math.dist(nodes[gate], nodes[target]) <= ring_radius * 0.62:
+                    try_add_local_edge(gate, target, "collector")
 
     local_boundary_indices: List[int] = []
     for point in get_local_boundary_points(global_seed, cx, cy):
         b_idx = ensure_node(nodes, node_lookup, point)
         local_boundary_indices.append(b_idx)
 
-    # Do not connect boundary points along chunk edges; that produces obvious
-    # straight seam lines when neighboring chunks stitch.
-
     local_hubs = list(set(local_candidates + list(access_indices)))
     for b_idx in local_boundary_indices:
         if not local_hubs:
             break
         target = min(local_hubs, key=lambda idx: math.dist(nodes[idx], nodes[b_idx]))
-        if math.dist(nodes[b_idx], nodes[target]) < 380:
-            try_add_local_edge(b_idx, target)
+        if math.dist(nodes[b_idx], nodes[target]) < 320:
+            try_add_local_edge(b_idx, target, "collector")
 
-    for _ in range(10):
+    for _ in range(8):
         comps = local_components(local_edges)
         if len(comps) <= 1:
             break
@@ -735,19 +601,17 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
             for a in comp:
                 for b in main_comp:
                     d = math.dist(nodes[a], nodes[b])
-                    if d <= 1300:
+                    if d <= 360:
                         bridge_candidates.append((d, a, b))
             bridge_candidates.sort(key=lambda t: t[0])
             connected = False
-            for _, a, b in bridge_candidates[:80]:
-                if try_add_local_edge(a, b):
+            for _, a, b in bridge_candidates[:40]:
+                if try_add_local_edge(a, b, "collector"):
                     connected = True
                     changed = True
                     break
             if not connected:
-                # Keep meaningful local components when no valid bridge is found.
-                # This avoids wiping out most local roads in highway-heavy chunks.
-                if len(comp) >= 18:
+                if len(comp) >= 12:
                     continue
                 kept_edges: List[Edge] = []
                 kept_set: Set[Edge] = set()
@@ -759,12 +623,18 @@ def build_chunk_graph(global_seed: int, cx: int, cy: int, circle_level: int) -> 
                 local_edges[:] = kept_edges
                 local_edge_set.clear()
                 local_edge_set.update(kept_set)
-                rebuild_local_indexes()
+                rebuild_local_degree()
                 changed = True
         if not changed:
             break
 
-    return nodes, highway_edges, local_edges
+    classed_highways: List[ClassedEdge] = []
+    for a, b in highway_edges:
+        edge = (a, b) if a < b else (b, a)
+        road_class: RoadClass = "motorway" if edge in motorway_edge_set else "arterial"
+        classed_highways.append((a, b, road_class))
+    classed_locals: List[ClassedEdge] = [(a, b, local_edge_class.get((a, b) if a < b else (b, a), "residential")) for a, b in local_edges]
+    return nodes, classed_highways, classed_locals
 
 
 def visible_world_rect(
@@ -823,14 +693,12 @@ def prune_far_chunks(
     zoom: float,
     offset_x: float,
     offset_y: float,
-    keep_radius_min: int = 0,
 ) -> None:
     center_world = screen_to_world(width * 0.5, (UI_HEIGHT + height) * 0.5, zoom, offset_x, offset_y)
     center_cx, center_cy = chunk_coords_for_world(center_world[0], center_world[1])
-    keep_radius = max(MAX_CHUNK_RADIUS, keep_radius_min)
     to_delete: List[Tuple[int, int]] = []
-    for cx, cy in chunk_cache:
-        if max(abs(cx - center_cx), abs(cy - center_cy)) > keep_radius:
-            to_delete.append((cx, cy))
+    for tx, ty in chunk_cache:
+        if max(abs(tx - center_cx), abs(ty - center_cy)) > MAX_CHUNK_RADIUS:
+            to_delete.append((tx, ty))
     for key in to_delete:
         del chunk_cache[key]

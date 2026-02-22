@@ -1,4 +1,4 @@
-from typing import List, Tuple
+from typing import List, Literal, Tuple
 
 WIDTH, HEIGHT = 1200, 800
 UI_HEIGHT = 80
@@ -51,5 +51,7 @@ BUTTON_HOVER = (45, 45, 45)
 
 Node = Tuple[float, float]
 Edge = Tuple[int, int]
-ChunkData = Tuple[List[Node], List[Edge], List[Edge]]
+RoadClass = Literal["motorway", "arterial", "collector", "residential"]
+ClassedEdge = Tuple[int, int, RoadClass]
+ChunkData = Tuple[List[Node], List[ClassedEdge], List[ClassedEdge]]
 DistrictProfile = Tuple[float, float, float]

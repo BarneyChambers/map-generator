@@ -2,23 +2,45 @@ from typing import Dict, List, Tuple
 
 import pygame
 
-from .config import BUTTON_BG, BUTTON_HOVER, CHUNK_SIZE, HEIGHT, UI_HEIGHT, WHITE, WIDTH, ChunkData
+from .config import (
+    BUTTON_BG,
+    BUTTON_HOVER,
+    CHUNK_SIZE,
+    HEIGHT,
+    UI_HEIGHT,
+    WHITE,
+    WIDTH,
+    ChunkData,
+    RoadClass,
+)
 from .geometry import clamp, world_to_screen
 
-HIGHWAY_CASING = (170, 122, 57)
-HIGHWAY_FILL = (247, 205, 124)
-HIGHWAY_CENTER = (255, 232, 166)
-LOCAL_CASING = (99, 112, 128)
-LOCAL_FILL = (236, 239, 244)
+# Class-aware visual style for Sprint 2 hierarchy rendering.
+ROAD_COLORS: Dict[RoadClass, Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int] | None]] = {
+    "motorway": ((170, 122, 57), (247, 205, 124), (255, 232, 166)),
+    "arterial": ((86, 98, 116), (182, 197, 219), None),
+    "collector": ((98, 108, 124), (205, 214, 226), None),
+    "residential": ((90, 98, 112), (176, 184, 196), None),
+}
 
 
-def road_widths(zoom: float) -> Tuple[int, int, int, int, int]:
-    highway_core = max(2, int(2.4 * zoom))
-    highway_outer = max(highway_core + 2, int(4.2 * zoom))
-    highway_center = max(1, int(highway_core * 0.45))
-    local_core = max(1, int(1.4 * zoom))
-    local_outer = max(local_core + 1, int(2.6 * zoom))
-    return highway_outer, highway_core, highway_center, local_outer, local_core
+def class_widths(road_class: RoadClass, zoom: float) -> Tuple[int, int, int]:
+    if road_class == "motorway":
+        core = max(2, int(2.4 * zoom))
+        outer = max(core + 2, int(4.2 * zoom))
+        center = max(1, int(core * 0.45))
+        return outer, core, center
+    if road_class == "arterial":
+        core = max(2, int(1.9 * zoom))
+        outer = max(core + 1, int(3.1 * zoom))
+        return outer, core, 0
+    if road_class == "collector":
+        core = max(1, int(1.45 * zoom))
+        outer = max(core + 1, int(2.55 * zoom))
+        return outer, core, 0
+    core = max(1, int(1.2 * zoom))
+    outer = max(core + 1, int(2.2 * zoom))
+    return outer, core, 0
 
 
 def draw_road_segment(
@@ -56,17 +78,51 @@ def segment_outside_view(sx1: float, sy1: float, sx2: float, sy2: float) -> bool
     return max_x < 0 or min_x > WIDTH or max_y < UI_HEIGHT or min_y > HEIGHT
 
 
-def should_draw_local_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoom: float) -> bool:
-    if zoom >= 0.65:
-        return True
+def should_draw_local_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoom: float, road_class: RoadClass) -> bool:
+    if road_class == "collector":
+        if zoom >= 0.55:
+            return True
+    else:
+        if zoom >= 0.65:
+            return True
     x1, y1 = nodes[a]
     x2, y2 = nodes[b]
     screen_len = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 * zoom
+    if road_class == "collector":
+        if zoom < 0.3:
+            return screen_len >= 1.2
+        if zoom < 0.45:
+            return screen_len >= 0.95
+        return screen_len >= 0.75
     if zoom < 0.3:
         return screen_len >= 2.0
     if zoom < 0.45:
         return screen_len >= 1.4
     return screen_len >= 1.0
+
+
+def draw_classed_edge(
+    target: pygame.Surface,
+    start: Tuple[float, float],
+    end: Tuple[float, float],
+    road_class: RoadClass,
+    zoom: float,
+    anti_alias_thin: bool = False,
+) -> None:
+    casing, fill, center = ROAD_COLORS[road_class]
+    outer, core, center_width = class_widths(road_class, zoom)
+    draw_road_segment(
+        target,
+        start,
+        end,
+        casing,
+        outer,
+        fill,
+        core,
+        center,
+        center_width,
+        anti_alias_thin=anti_alias_thin,
+    )
 
 
 def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: float) -> Tuple[pygame.Surface, int]:
@@ -77,10 +133,9 @@ def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: flo
     surf_w = max(1, int(CHUNK_SIZE * zoom)) + 2 * pad
     surf_h = max(1, int(CHUNK_SIZE * zoom)) + 2 * pad
     chunk_surface = pygame.Surface((surf_w, surf_h), pygame.SRCALPHA)
-    highway_outer, highway_core, highway_center, local_outer, local_core = road_widths(zoom)
 
-    for a, b in local_edges:
-        if not should_draw_local_edge(nodes, a, b, zoom):
+    for a, b, road_class in local_edges:
+        if not should_draw_local_edge(nodes, a, b, zoom, road_class):
             continue
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
@@ -88,35 +143,16 @@ def build_chunk_surface(chunk_data: ChunkData, coord: Tuple[int, int], zoom: flo
         sy1 = (y1 - chunk_y) * zoom + pad
         sx2 = (x2 - chunk_x) * zoom + pad
         sy2 = (y2 - chunk_y) * zoom + pad
-        draw_road_segment(
-            chunk_surface,
-            (sx1, sy1),
-            (sx2, sy2),
-            LOCAL_CASING,
-            local_outer,
-            LOCAL_FILL,
-            local_core,
-            anti_alias_thin=True,
-        )
+        draw_classed_edge(chunk_surface, (sx1, sy1), (sx2, sy2), road_class, zoom, anti_alias_thin=True)
 
-    for a, b in highway_edges:
+    for a, b, road_class in highway_edges:
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
         sx1 = (x1 - chunk_x) * zoom + pad
         sy1 = (y1 - chunk_y) * zoom + pad
         sx2 = (x2 - chunk_x) * zoom + pad
         sy2 = (y2 - chunk_y) * zoom + pad
-        draw_road_segment(
-            chunk_surface,
-            (sx1, sy1),
-            (sx2, sy2),
-            HIGHWAY_CASING,
-            highway_outer,
-            HIGHWAY_FILL,
-            highway_core,
-            HIGHWAY_CENTER,
-            highway_center,
-        )
+        draw_classed_edge(chunk_surface, (sx1, sy1), (sx2, sy2), road_class, zoom, anti_alias_thin=False)
 
     return chunk_surface, pad
 
@@ -130,42 +166,22 @@ def draw_chunk_lines(
     offset_y: float,
 ) -> None:
     nodes, highway_edges, local_edges = chunk_data
-    highway_outer, highway_core, highway_center, local_outer, local_core = road_widths(zoom)
 
-    for a, b in local_edges:
-        if not should_draw_local_edge(nodes, a, b, zoom):
+    for a, b, road_class in local_edges:
+        if not should_draw_local_edge(nodes, a, b, zoom, road_class):
             continue
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
         sx1, sy1 = world_to_screen(x1, y1, zoom, offset_x, offset_y)
         sx2, sy2 = world_to_screen(x2, y2, zoom, offset_x, offset_y)
-        draw_road_segment(
-            target,
-            (sx1, sy1),
-            (sx2, sy2),
-            LOCAL_CASING,
-            local_outer,
-            LOCAL_FILL,
-            local_core,
-            anti_alias_thin=True,
-        )
+        draw_classed_edge(target, (sx1, sy1), (sx2, sy2), road_class, zoom, anti_alias_thin=True)
 
-    for a, b in highway_edges:
+    for a, b, road_class in highway_edges:
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
         sx1, sy1 = world_to_screen(x1, y1, zoom, offset_x, offset_y)
         sx2, sy2 = world_to_screen(x2, y2, zoom, offset_x, offset_y)
-        draw_road_segment(
-            target,
-            (sx1, sy1),
-            (sx2, sy2),
-            HIGHWAY_CASING,
-            highway_outer,
-            HIGHWAY_FILL,
-            highway_core,
-            HIGHWAY_CENTER,
-            highway_center,
-        )
+        draw_classed_edge(target, (sx1, sy1), (sx2, sy2), road_class, zoom, anti_alias_thin=False)
 
 
 def draw_graph(
