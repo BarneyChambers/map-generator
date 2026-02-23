@@ -52,7 +52,15 @@ BUTTON_HOVER = (45, 45, 45)
 
 Node = Tuple[float, float]
 Edge = Tuple[int, int]
-RoadClass = Literal["motorway", "arterial", "collector", "residential"]
+RoadClass = Literal[
+    "motorway",
+    "arterial",
+    "collector",
+    "residential",
+    "motorway_bridge",
+    "arterial_bridge",
+    "collector_bridge",
+]
 ClassedEdge = Tuple[int, int, RoadClass]
 RailClass = Literal["regional_rail", "commuter_rail"]
 ClassedRailEdge = Tuple[int, int, RailClass]

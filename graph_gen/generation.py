@@ -1,9 +1,15 @@
 import math
 import random
-from typing import Dict, List, Literal, Set, Tuple
+import time
+from dataclasses import dataclass
+from heapq import nsmallest
+from typing import Dict, List, Literal, Optional, Set, Tuple
 
 from .config import (
     CHUNK_SIZE,
+    ENABLE_SPRINT1_GEOMETRY_CLEANUP,
+    LOCAL_MIN_INTERSECTION_ANGLE_DEG,
+    LOCAL_MIN_SEGMENT_LENGTH,
     MAX_CHUNK_RADIUS,
     UI_HEIGHT,
     VISIBLE_PAD,
@@ -26,6 +32,8 @@ from .geometry import (
     segments_intersect,
     stable_mix,
 )
+from .generation_highways import motorway_lane_t, motorway_primary_axis, motorway_secondary_corridor_chance
+from .generation_rail import rail_hub_chunk, rail_lane_t, rail_macro_axis
 
 
 def boundary_anchors(global_seed: int, axis: str, line_index: int, orth_index: int) -> List[float]:
@@ -128,6 +136,52 @@ WaterSegment = Tuple[float, float, float, float, float]
 _WATER_SEGMENT_INDEX_CACHE: Dict[
     Tuple[int, int, int], Tuple[float, Dict[Tuple[int, int], List[WaterSegment]], List[WaterSegment]]
 ] = {}
+_BRIDGE_NODE_CACHE: Dict[Tuple[int, int, int], List[Node]] = {}
+_BRIDGE_NODE_INDEX_CACHE: Dict[Tuple[int, int, int], Tuple[float, Dict[Tuple[int, int], List[Node]], List[Node]]] = {}
+_BRIDGE_NODE_TANGENT_CACHE: Dict[Tuple[int, int, int], Dict[Tuple[int, int], Node]] = {}
+_LAST_STAGE_TIMINGS_MS: Dict[str, float] = {}
+
+
+@dataclass(frozen=True)
+class ConstraintContext:
+    global_seed: int
+    river_rarity: int
+    river_complexity: int
+    water_cell_size: float
+    water_bins: Dict[Tuple[int, int], List[WaterSegment]]
+    water_segments: List[WaterSegment]
+    bridge_cell_size: float
+    bridge_bins: Dict[Tuple[int, int], List[Node]]
+    bridge_nodes: List[Node]
+    bridge_tangents: Dict[Tuple[int, int], Node]
+
+
+def build_constraint_context(global_seed: int, river_rarity: int, river_complexity: int) -> ConstraintContext:
+    r = max(0, min(100, river_rarity))
+    c = max(0, min(100, river_complexity))
+    water_cell_size, water_bins, water_segments = _water_segment_index(global_seed, r, c)
+    bridge_cell_size, bridge_bins, bridge_nodes = _bridge_node_index(global_seed, r, c)
+    key = (global_seed, r, c)
+    tangents = _BRIDGE_NODE_TANGENT_CACHE.get(key)
+    if tangents is None:
+        get_bridge_nodes(global_seed, r, c)
+        tangents = _BRIDGE_NODE_TANGENT_CACHE.get(key, {})
+    return ConstraintContext(
+        global_seed=global_seed,
+        river_rarity=r,
+        river_complexity=c,
+        water_cell_size=water_cell_size,
+        water_bins=water_bins,
+        water_segments=water_segments,
+        bridge_cell_size=bridge_cell_size,
+        bridge_bins=bridge_bins,
+        bridge_nodes=bridge_nodes,
+        bridge_tangents=tangents,
+    )
+
+
+def get_last_stage_timings_ms() -> Dict[str, float]:
+    return dict(_LAST_STAGE_TIMINGS_MS)
 
 
 def _river_complexity_t(river_complexity: int) -> float:
@@ -444,6 +498,8 @@ def sample_river_metrics(global_seed: int, x: float, y: float, river_rarity: int
     for ix in range(cx - 1, cx + 2):
         for iy in range(cy - 1, cy + 2):
             candidates.extend(bins.get((ix, iy), []))
+    if candidates:
+        candidates = list(set(candidates))
     if not candidates:
         candidates = all_segments
 
@@ -476,42 +532,250 @@ def edge_crosses_river(global_seed: int, a: Node, b: Node, river_rarity: int, ri
     for ix in range(ix0, ix1 + 1):
         for iy in range(iy0, iy1 + 1):
             candidates.extend(bins.get((ix, iy), []))
+    if candidates:
+        candidates = list(set(candidates))
     if not candidates:
         candidates = all_segments
 
     for ax, ay, bx, by, local_w in candidates:
         p1 = (ax, ay)
         p2 = (bx, by)
-        if segments_intersect(a, b, p1, p2):
-            return True
-        if segment_min_distance(a, b, p1, p2) < local_w * 0.85:
+        if segment_within_distance(a, b, p1, p2, local_w * 0.85):
             return True
     return False
 
 
-def is_bridge_band(global_seed: int, x: float) -> bool:
-    spacing = 1900.0
-    band = 220.0
-    offset = float((stable_mix(global_seed, 1215) % 1900))
-    lane = (x - offset) % spacing
-    lane = min(lane, spacing - lane)
-    return lane < band
+def get_bridge_nodes(global_seed: int, river_rarity: int, river_complexity: int) -> List[Node]:
+    key = (global_seed, max(0, min(100, river_rarity)), max(0, min(100, river_complexity)))
+    cached = _BRIDGE_NODE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    channels = get_water_features(global_seed, river_rarity, river_complexity)
+    c_t = _river_complexity_t(river_complexity)
+    spacing = 1500.0 * (1.0 + 0.45 * c_t)
+    snap = 60.0
+    points: List[Node] = []
+    seen: Set[Tuple[int, int]] = set()
+    tangents: Dict[Tuple[int, int], Node] = {}
+    for ch_idx, (pts, _half_w, kind) in enumerate(channels):
+        if len(pts) < 2:
+            continue
+        keep_rate = 62 if kind == 0 else (42 if kind == 1 else 24)
+        next_mark = spacing * (0.45 + 0.4 * ((stable_mix(global_seed, 1605, ch_idx) % 1000) / 999.0))
+        covered = 0.0
+        for i in range(len(pts) - 1):
+            ax, ay = pts[i]
+            bx, by = pts[i + 1]
+            seg_len = math.dist((ax, ay), (bx, by))
+            if seg_len < 1e-6:
+                continue
+            while covered + seg_len >= next_mark:
+                t = (next_mark - covered) / seg_len
+                px = ax + (bx - ax) * t
+                py = ay + (by - ay) * t
+                token = stable_mix(global_seed, 1606, ch_idx, int(next_mark))
+                if token % 100 < keep_rate:
+                    sx = int(round(px / snap))
+                    sy = int(round(py / snap))
+                    key_xy = (sx, sy)
+                    if key_xy not in seen:
+                        tx = bx - ax
+                        ty = by - ay
+                        tlen = math.hypot(tx, ty)
+                        if tlen < 1e-6:
+                            tx, ty = 1.0, 0.0
+                        else:
+                            tx, ty = tx / tlen, ty / tlen
+                        seen.add(key_xy)
+                        points.append((sx * snap, sy * snap))
+                        tangents[key_xy] = (tx, ty)
+                next_mark += spacing * (0.92 + 0.22 * ((token >> 8) % 1000) / 999.0)
+            covered += seg_len
+    _BRIDGE_NODE_CACHE[key] = points
+    _BRIDGE_NODE_TANGENT_CACHE[key] = tangents
+    return points
+
+
+def _bridge_node_index(
+    global_seed: int,
+    river_rarity: int,
+    river_complexity: int,
+) -> Tuple[float, Dict[Tuple[int, int], List[Node]], List[Node]]:
+    key = (global_seed, max(0, min(100, river_rarity)), max(0, min(100, river_complexity)))
+    cached = _BRIDGE_NODE_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    nodes = get_bridge_nodes(global_seed, river_rarity, river_complexity)
+    cell_size = 900.0
+    bins: Dict[Tuple[int, int], List[Node]] = {}
+    for x, y in nodes:
+        ix = math.floor(x / cell_size)
+        iy = math.floor(y / cell_size)
+        bins.setdefault((ix, iy), []).append((x, y))
+    out = (cell_size, bins, nodes)
+    _BRIDGE_NODE_INDEX_CACHE[key] = out
+    return out
 
 
 def is_bridge_crossing_allowed(
     global_seed: int,
-    x: float,
+    a: Node,
+    b: Node,
     river_rarity: int,
     river_complexity: int,
+    road_class: RoadClass = "collector",
 ) -> bool:
+    return bridge_node_for_crossing(global_seed, a, b, river_rarity, river_complexity, road_class=road_class) is not None
+
+
+def bridge_node_for_crossing(
+    global_seed: int,
+    a: Node,
+    b: Node,
+    river_rarity: int,
+    river_complexity: int,
+    road_class: RoadClass = "collector",
+    ctx: Optional[ConstraintContext] = None,
+) -> Optional[Node]:
+    if ctx is None:
+        ctx = build_constraint_context(global_seed, river_rarity, river_complexity)
     c_t = _river_complexity_t(river_complexity)
-    weights = water_profile_weights(global_seed, river_rarity, river_complexity)
-    spacing = 1800.0 * (1.0 + 0.85 * c_t + 0.55 * weights["lagoonCanal"])
-    band = 220.0 * (1.0 - 0.45 * c_t)
-    offset = float(stable_mix(global_seed, 1215, int(river_rarity), int(river_complexity)) % int(spacing))
-    lane = (x - offset) % spacing
-    lane = min(lane, spacing - lane)
-    return lane < band
+    threshold = 230.0 * (1.0 - 0.25 * c_t)
+    cell_size, bins, all_nodes = ctx.bridge_cell_size, ctx.bridge_bins, ctx.bridge_nodes
+    tangents = ctx.bridge_tangents
+    if not all_nodes:
+        return None
+    mid = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+    _river_edge, river_w = ctx_sample_river_metrics(ctx, mid[0], mid[1])
+    seg_len = math.dist(a, b)
+    rdx = b[0] - a[0]
+    rdy = b[1] - a[1]
+    rlen = math.hypot(rdx, rdy)
+    if rlen < 1e-6:
+        return None
+    rdx, rdy = rdx / rlen, rdy / rlen
+    # Reject long diagonal "bridges" across wide river zones.
+    if seg_len > max(340.0, river_w * 8.5):
+        return None
+
+    min_x = min(a[0], b[0]) - threshold
+    max_x = max(a[0], b[0]) + threshold
+    min_y = min(a[1], b[1]) - threshold
+    max_y = max(a[1], b[1]) + threshold
+    ix0 = math.floor(min_x / cell_size)
+    ix1 = math.floor(max_x / cell_size)
+    iy0 = math.floor(min_y / cell_size)
+    iy1 = math.floor(max_y / cell_size)
+    candidates: List[Node] = []
+    for ix in range(ix0, ix1 + 1):
+        for iy in range(iy0, iy1 + 1):
+            candidates.extend(bins.get((ix, iy), []))
+    if not candidates:
+        candidates = all_nodes
+    best_node: Optional[Node] = None
+    best_score = float("inf")
+    # Enforce near-perpendicular bridge crossings.
+    # dot ~= 0 means road is perpendicular to river tangent.
+    dot_limit = 0.52
+    class_keep = 72
+    if road_class in ("motorway", "motorway_bridge"):
+        class_keep = 88
+    elif road_class in ("arterial", "arterial_bridge"):
+        class_keep = 80
+    for px, py in candidates:
+        seg_d = point_segment_distance((px, py), a, b)
+        if seg_d > threshold:
+            continue
+        tk = (int(round(px)), int(round(py)))
+        tx, ty = tangents.get(tk, (1.0, 0.0))
+        if abs(rdx * tx + rdy * ty) > dot_limit:
+            continue
+        # Require endpoints to be on opposite banks around this bridge site.
+        nx, ny = -ty, tx
+        sa = (a[0] - px) * nx + (a[1] - py) * ny
+        sb = (b[0] - px) * nx + (b[1] - py) * ny
+        bank_min = max(18.0, river_w * 0.25)
+        if sa * sb >= 0.0 or abs(sa) < bank_min or abs(sb) < bank_min:
+            continue
+        # Deterministic bridge-site activation chance (site-first model).
+        token = stable_mix(global_seed, 1608, tk[0], tk[1], class_keep) % 100
+        if token >= class_keep:
+            continue
+        mid_d = math.dist((px, py), mid)
+        score = seg_d * 1.8 + mid_d
+        if score < best_score:
+            best_score = score
+            best_node = (px, py)
+    return best_node
+
+
+def bridge_tangent_for_node(
+    global_seed: int,
+    bridge_node: Node,
+    river_rarity: int,
+    river_complexity: int,
+) -> Node:
+    key = (global_seed, max(0, min(100, river_rarity)), max(0, min(100, river_complexity)))
+    tangents = _BRIDGE_NODE_TANGENT_CACHE.get(key)
+    if tangents is None:
+        get_bridge_nodes(global_seed, river_rarity, river_complexity)
+        tangents = _BRIDGE_NODE_TANGENT_CACHE.get(key, {})
+    k = (int(round(bridge_node[0])), int(round(bridge_node[1])))
+    return tangents.get(k, (1.0, 0.0))
+
+
+def ctx_sample_river_metrics(ctx: ConstraintContext, x: float, y: float) -> Tuple[float, float]:
+    if not ctx.water_segments:
+        return float("inf"), 0.0
+    cx = math.floor(x / ctx.water_cell_size)
+    cy = math.floor(y / ctx.water_cell_size)
+    candidates: List[WaterSegment] = []
+    for ix in range(cx - 1, cx + 2):
+        for iy in range(cy - 1, cy + 2):
+            candidates.extend(ctx.water_bins.get((ix, iy), []))
+    if candidates:
+        candidates = list(set(candidates))
+    if not candidates:
+        candidates = ctx.water_segments
+    best_edge = float("inf")
+    best_width = 0.0
+    for ax, ay, bx, by, local_width in candidates:
+        d = _point_to_segment_distance(x, y, ax, ay, bx, by)
+        edge = d - local_width
+        if edge < best_edge:
+            best_edge = edge
+            best_width = local_width
+    return best_edge, max(12.0, best_width)
+
+
+def ctx_edge_crosses_river(ctx: ConstraintContext, a: Node, b: Node) -> bool:
+    if not ctx.water_segments:
+        return False
+    min_x = min(a[0], b[0]) - 140.0
+    max_x = max(a[0], b[0]) + 140.0
+    min_y = min(a[1], b[1]) - 140.0
+    max_y = max(a[1], b[1]) + 140.0
+    ix0 = math.floor(min_x / ctx.water_cell_size)
+    ix1 = math.floor(max_x / ctx.water_cell_size)
+    iy0 = math.floor(min_y / ctx.water_cell_size)
+    iy1 = math.floor(max_y / ctx.water_cell_size)
+    candidates: List[WaterSegment] = []
+    for ix in range(ix0, ix1 + 1):
+        for iy in range(iy0, iy1 + 1):
+            candidates.extend(ctx.water_bins.get((ix, iy), []))
+    if candidates:
+        candidates = list(set(candidates))
+    if not candidates:
+        candidates = ctx.water_segments
+    for ax, ay, bx, by, local_w in candidates:
+        if segment_within_distance(a, b, (ax, ay), (bx, by), local_w * 0.85):
+            return True
+    return False
+
+
+def ctx_bridge_tangent_for_node(ctx: ConstraintContext, bridge_node: Node) -> Node:
+    k = (int(round(bridge_node[0])), int(round(bridge_node[1])))
+    return ctx.bridge_tangents.get(k, (1.0, 0.0))
 
 
 def sample_park_multiplier(global_seed: int, x: float, y: float) -> float:
@@ -565,6 +829,45 @@ def sample_land_multiplier(
     constrained = clamp(base * river_mult * park_mult * core_mult, 0.04, 1.0)
 
     # 0% => constraints disabled, 100% => baseline, >100% => stronger suppression.
+    blend = clamp(constraint_strength / 100.0, 0.0, 2.2)
+    return clamp(1.0 - (1.0 - constrained) * blend, 0.03, 1.0)
+
+
+def sample_land_multiplier_ctx(
+    ctx: ConstraintContext,
+    x: float,
+    y: float,
+    constraint_strength: int,
+) -> float:
+    global_seed = ctx.global_seed
+    p1 = ((stable_mix(global_seed, 990) & 0xFFFF) / 65535.0) * math.tau
+    p2 = ((stable_mix(global_seed, 991) & 0xFFFF) / 65535.0) * math.tau
+    p3 = ((stable_mix(global_seed, 992) & 0xFFFF) / 65535.0) * math.tau
+    p4 = ((stable_mix(global_seed, 994) & 0xFFFF) / 65535.0) * math.tau
+    low_a = 0.5 + 0.5 * math.sin(x * 0.00085 + p1) * math.cos(y * 0.00078 + p2)
+    low_b = 0.5 + 0.5 * math.sin((x + y) * 0.00042 + p3)
+    low_c = 0.5 + 0.5 * math.cos(x * 0.00031 - y * 0.00027 + p4)
+    score = 0.45 * low_a + 0.35 * low_b + 0.20 * low_c
+    if score < 0.12:
+        base = 0.18
+    elif score < 0.28:
+        base = 0.40
+    elif score < 0.45:
+        base = 0.70
+    else:
+        base = 1.0
+    river_d, river_w = ctx_sample_river_metrics(ctx, x, y)
+    if river_d < river_w * 0.9:
+        river_mult = 0.04
+    elif river_d < river_w * 1.35:
+        river_mult = 0.20
+    elif river_d < river_w * 1.9:
+        river_mult = 0.55
+    else:
+        river_mult = 1.0
+    park_mult = sample_park_multiplier(global_seed, x, y)
+    core_mult = 0.78 + 0.35 * sample_city_centrality(global_seed, x, y)
+    constrained = clamp(base * river_mult * park_mult * core_mult, 0.04, 1.0)
     blend = clamp(constraint_strength / 100.0, 0.0, 2.2)
     return clamp(1.0 - (1.0 - constrained) * blend, 0.03, 1.0)
 
@@ -628,6 +931,42 @@ def point_segment_distance(point: Node, a: Node, b: Node) -> float:
     cx = ax + t * abx
     cy = ay + t * aby
     return math.dist(point, (cx, cy))
+
+
+def _axis_gap(min_a: float, max_a: float, min_b: float, max_b: float) -> float:
+    if max_a < min_b:
+        return min_b - max_a
+    if max_b < min_a:
+        return min_a - max_b
+    return 0.0
+
+
+def segment_within_distance(a1: Node, a2: Node, b1: Node, b2: Node, threshold: float) -> bool:
+    if threshold <= 0.0:
+        return segments_intersect(a1, a2, b1, b2)
+    min_ax = min(a1[0], a2[0])
+    max_ax = max(a1[0], a2[0])
+    min_ay = min(a1[1], a2[1])
+    max_ay = max(a1[1], a2[1])
+    min_bx = min(b1[0], b2[0])
+    max_bx = max(b1[0], b2[0])
+    min_by = min(b1[1], b2[1])
+    max_by = max(b1[1], b2[1])
+    dx = _axis_gap(min_ax, max_ax, min_bx, max_bx)
+    dy = _axis_gap(min_ay, max_ay, min_by, max_by)
+    if dx * dx + dy * dy > threshold * threshold:
+        return False
+    if segments_intersect(a1, a2, b1, b2):
+        return True
+    if point_segment_distance(a1, b1, b2) < threshold:
+        return True
+    if point_segment_distance(a2, b1, b2) < threshold:
+        return True
+    if point_segment_distance(b1, a1, a2) < threshold:
+        return True
+    if point_segment_distance(b2, a1, a2) < threshold:
+        return True
+    return False
 
 
 def segment_min_distance(a1: Node, a2: Node, b1: Node, b2: Node) -> float:
@@ -695,6 +1034,14 @@ def build_chunk_graph(
     rail_strength: int = 60,
     station_density: int = 55,
 ) -> ChunkData:
+    stage_t0 = time.perf_counter()
+    stage_timings: Dict[str, float] = {}
+
+    def mark_stage(name: str, start_ts: float) -> float:
+        now = time.perf_counter()
+        stage_timings[name] = (now - start_ts) * 1000.0
+        return now
+
     rng = random.Random(
         stable_mix(
             global_seed,
@@ -719,13 +1066,18 @@ def build_chunk_graph(
     highway_edge_set: Set[Edge] = set()
     local_edge_set: Set[Edge] = set()
     motorway_edge_set: Set[Edge] = set()
+    motorway_nodes: Set[int] = set()
+    bridge_edge_set: Set[Edge] = set()
     local_edge_class: Dict[Edge, RoadClass] = {}
+    motorway_interchange_degree: Dict[int, int] = {}
 
     x0 = cx * CHUNK_SIZE
     y0 = cy * CHUNK_SIZE
     x1 = x0 + CHUNK_SIZE
     y1 = y0 + CHUNK_SIZE
     safe_pad = 80.0
+    constraints = build_constraint_context(global_seed, river_rarity, river_complexity)
+    stage_t0 = mark_stage("water_constraints", stage_t0)
 
     center_idx = ensure_node(
         nodes,
@@ -763,12 +1115,152 @@ def build_chunk_graph(
     motorway_strength_t = clamp(motorway_strength / 100.0, 0.0, 1.0)
     density_t = clamp(local_density / 100.0, 0.35, 1.85)
     chunk_center = (x0 + CHUNK_SIZE * 0.5, y0 + CHUNK_SIZE * 0.5)
+    city_cx, city_cy = city_center(global_seed)
     core_t = sample_city_centrality(global_seed, chunk_center[0], chunk_center[1])
     seam_density_t = density_t
     density_t = clamp(density_t * (0.72 + 0.95 * core_t), 0.35, 2.0)
+    core_zone_t = clamp((core_t - 0.55) / 0.45, 0.0, 1.0)
+    suburb_zone_t = clamp((0.45 - core_t) / 0.45, 0.0, 1.0)
+    inner_zone_t = clamp(1.0 - core_zone_t - suburb_zone_t, 0.0, 1.0)
     macro_cx = cx // 6
     macro_cy = cy // 6
     motorway_target = max(1, min(3, 1 + int(round(motorway_strength_t * 2.0))))
+
+    max_interchanges_per_motorway_node = 2 + (1 if core_t > 0.55 else 0)
+
+    def _project_t_on_segment(point: Node, seg_a: Node, seg_b: Node) -> float:
+        abx = seg_b[0] - seg_a[0]
+        aby = seg_b[1] - seg_a[1]
+        denom = abx * abx + aby * aby
+        if denom < 1e-9:
+            return 0.0
+        t = ((point[0] - seg_a[0]) * abx + (point[1] - seg_a[1]) * aby) / denom
+        return clamp(t, 0.0, 1.0)
+
+    def _add_highway_edge_raw(a_idx: int, b_idx: int, edge_class: RoadClass, mark_bridge: bool = False) -> bool:
+        edge = (a_idx, b_idx) if a_idx < b_idx else (b_idx, a_idx)
+        already = edge in highway_edge_set
+        if not already and not add_edge(highway_edges, highway_edge_set, a_idx, b_idx):
+            return False
+        if edge_class == "motorway":
+            motorway_edge_set.add(edge)
+            motorway_nodes.add(a_idx)
+            motorway_nodes.add(b_idx)
+        if mark_bridge:
+            bridge_edge_set.add(edge)
+        return True
+
+    def _bridge_split_for_segment(a_pt: Node, b_pt: Node) -> Optional[Tuple[Node, Node]]:
+        mx = (a_pt[0] + b_pt[0]) * 0.5
+        my = (a_pt[1] + b_pt[1]) * 0.5
+        rdx = b_pt[0] - a_pt[0]
+        rdy = b_pt[1] - a_pt[1]
+        seg_len = math.hypot(rdx, rdy)
+        if seg_len < 1e-6:
+            return None
+        rdx, rdy = rdx / seg_len, rdy / seg_len
+
+        min_x = min(a_pt[0], b_pt[0]) - 140.0
+        max_x = max(a_pt[0], b_pt[0]) + 140.0
+        min_y = min(a_pt[1], b_pt[1]) - 140.0
+        max_y = max(a_pt[1], b_pt[1]) + 140.0
+        ix0 = math.floor(min_x / constraints.water_cell_size)
+        ix1 = math.floor(max_x / constraints.water_cell_size)
+        iy0 = math.floor(min_y / constraints.water_cell_size)
+        iy1 = math.floor(max_y / constraints.water_cell_size)
+        candidates: List[WaterSegment] = []
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                candidates.extend(constraints.water_bins.get((ix, iy), []))
+        if candidates:
+            candidates = list(set(candidates))
+        if not candidates:
+            candidates = constraints.water_segments
+        if not candidates:
+            return None
+
+        best: Optional[Tuple[float, float, float, float, float]] = None
+        best_score = float("inf")
+        for ax, ay, bx, by, local_w in candidates:
+            if not segment_within_distance(a_pt, b_pt, (ax, ay), (bx, by), local_w * 0.95):
+                continue
+            tx = bx - ax
+            ty = by - ay
+            tlen = math.hypot(tx, ty)
+            if tlen < 1e-6:
+                continue
+            tx, ty = tx / tlen, ty / tlen
+            if abs(rdx * tx + rdy * ty) > 0.58:
+                continue
+            wmid = ((ax + bx) * 0.5, (ay + by) * 0.5)
+            t_mid = _project_t_on_segment(wmid, a_pt, b_pt)
+            center = (a_pt[0] + (b_pt[0] - a_pt[0]) * t_mid, a_pt[1] + (b_pt[1] - a_pt[1]) * t_mid)
+            score = point_segment_distance(center, (ax, ay), (bx, by))
+            if score < best_score:
+                best_score = score
+                best = (tx, ty, local_w, center[0], center[1])
+        if best is None:
+            return None
+
+        tx, ty, local_w, cxp, cyp = best
+        nx, ny = -ty, tx
+        center_t = _project_t_on_segment((cxp, cyp), a_pt, b_pt)
+        span_half = clamp(local_w * 0.95, 24.0, 88.0)
+        span_dt = span_half / seg_len
+        t1 = clamp(center_t - span_dt, 0.0, 1.0)
+        t2 = clamp(center_t + span_dt, 0.0, 1.0)
+        if t1 <= 0.16 or t2 >= 0.84 or (t2 - t1) < 0.06:
+            return None
+        s1 = (a_pt[0] + (b_pt[0] - a_pt[0]) * t1, a_pt[1] + (b_pt[1] - a_pt[1]) * t1)
+        s2 = (a_pt[0] + (b_pt[0] - a_pt[0]) * t2, a_pt[1] + (b_pt[1] - a_pt[1]) * t2)
+        sa = (s1[0] - cxp) * nx + (s1[1] - cyp) * ny
+        sb = (s2[0] - cxp) * nx + (s2[1] - cyp) * ny
+        if sa * sb >= 0.0:
+            return None
+        return s1, s2
+
+    def add_highway_edge(a: int, b: int, road_class: RoadClass) -> bool:
+        key = (a, b) if a < b else (b, a)
+        is_new = key not in highway_edge_set
+        a_pt = nodes[a]
+        b_pt = nodes[b]
+        a_edge, a_width = ctx_sample_river_metrics(constraints, a_pt[0], a_pt[1])
+        b_edge, b_width = ctx_sample_river_metrics(constraints, b_pt[0], b_pt[1])
+        if a_edge < -a_width * 0.45 or b_edge < -b_width * 0.45:
+            return False
+
+        if road_class == "arterial" and is_new:
+            touching = [idx for idx in (a, b) if idx in motorway_nodes]
+            for idx in set(touching):
+                if motorway_interchange_degree.get(idx, 0) >= max_interchanges_per_motorway_node:
+                    return False
+
+        crosses = ctx_edge_crosses_river(constraints, a_pt, b_pt)
+        if crosses:
+            if road_class != "motorway":
+                return False
+            split = _bridge_split_for_segment(a_pt, b_pt)
+            if split is None:
+                return False
+            s1_idx = ensure_node(nodes, node_lookup, split[0])
+            s2_idx = ensure_node(nodes, node_lookup, split[1])
+            if s1_idx in (a, b) or s2_idx in (a, b) or s1_idx == s2_idx:
+                return False
+            if not _add_highway_edge_raw(a, s1_idx, "motorway"):
+                return False
+            if not _add_highway_edge_raw(s1_idx, s2_idx, "motorway", mark_bridge=True):
+                return False
+            if not _add_highway_edge_raw(s2_idx, b, "motorway"):
+                return False
+            return True
+
+        if not _add_highway_edge_raw(a, b, road_class):
+            return False
+        if road_class == "arterial" and is_new:
+            for idx in set(idx for idx in (a, b) if idx in motorway_nodes):
+                motorway_interchange_degree[idx] = motorway_interchange_degree.get(idx, 0) + 1
+        return True
+
     for i in range(trunk_count):
         start = boundary_indices[(i * 2) % boundary_count]
         opposite_shift = (boundary_count // 2) + rng.randint(-1, 1)
@@ -781,15 +1273,12 @@ def build_chunk_graph(
         mx = clamp((sx + ex) * 0.5 + rng.uniform(-CHUNK_SIZE * 0.18, CHUNK_SIZE * 0.18), x0 + safe_pad, x1 - safe_pad)
         my = clamp((sy + ey) * 0.5 + rng.uniform(-CHUNK_SIZE * 0.18, CHUNK_SIZE * 0.18), y0 + safe_pad, y1 - safe_pad)
         mid = ensure_node(nodes, node_lookup, (mx, my))
-        is_motorway_trunk = i < motorway_target
+        # Keep seed trunks arterial; dedicated motorway corridors are added below.
+        is_motorway_trunk = False
         if math.dist(nodes[start], nodes[mid]) >= 32:
-            if add_edge(highway_edges, highway_edge_set, start, mid) and is_motorway_trunk:
-                edge = (start, mid) if start < mid else (mid, start)
-                motorway_edge_set.add(edge)
+            add_highway_edge(start, mid, "motorway" if is_motorway_trunk else "arterial")
         if math.dist(nodes[mid], nodes[end]) >= 32:
-            if add_edge(highway_edges, highway_edge_set, mid, end) and is_motorway_trunk:
-                edge = (mid, end) if mid < end else (end, mid)
-                motorway_edge_set.add(edge)
+            add_highway_edge(mid, end, "motorway" if is_motorway_trunk else "arterial")
         major_nodes.extend([start, mid, end])
 
     major_unique = list(set(major_nodes))
@@ -803,8 +1292,8 @@ def build_chunk_graph(
         kx = clamp((nodes[a][0] + nodes[b][0]) * 0.5 + rng.uniform(-60, 60), x0 + safe_pad, x1 - safe_pad)
         ky = clamp((nodes[a][1] + nodes[b][1]) * 0.5 + rng.uniform(-60, 60), y0 + safe_pad, y1 - safe_pad)
         kink = ensure_node(nodes, node_lookup, (kx, ky))
-        add_edge(highway_edges, highway_edge_set, a, kink)
-        add_edge(highway_edges, highway_edge_set, kink, b)
+        add_highway_edge(a, kink, "arterial")
+        add_highway_edge(kink, b, "arterial")
 
     circle_factor = clamp(circle_level / 100.0, 0.0, 1.0)
     max_rings = 2 if circle_factor >= 0.7 else (1 if circle_factor >= 0.2 else 0)
@@ -824,12 +1313,17 @@ def build_chunk_graph(
             x = clamp(center_x + math.cos(theta) * radius, x0 + safe_pad, x1 - safe_pad)
             y = clamp(center_y + math.sin(theta) * radius, y0 + safe_pad, y1 - safe_pad)
             ring_indices.append(ensure_node(nodes, node_lookup, (x, y)))
+        ring_edge_class: RoadClass = "arterial"
+        if (
+            motorway_strength_t > 0.82
+            and 0.28 < core_t < 0.72
+            and (stable_mix(global_seed, 1981, cx, cy, r) % 100) < 14
+        ):
+            ring_edge_class = "motorway"
         for j in range(segments):
             a = ring_indices[j]
             b = ring_indices[(j + 1) % segments]
-            if add_edge(highway_edges, highway_edge_set, a, b):
-                edge = (a, b) if a < b else (b, a)
-                motorway_edge_set.add(edge)
+            add_highway_edge(a, b, ring_edge_class)
         ring_nodes_by_ring.append(ring_indices)
 
     interior_candidates = major_unique if major_unique else [center_idx]
@@ -841,10 +1335,35 @@ def build_chunk_graph(
             mid_x = clamp((nodes[b_idx][0] + nodes[target][0]) * 0.5 + rng.uniform(-40, 40), x0 + 20, x1 - 20)
             mid_y = clamp((nodes[b_idx][1] + nodes[target][1]) * 0.5 + rng.uniform(-40, 40), y0 + 20, y1 - 20)
             mid_idx = ensure_node(nodes, node_lookup, (mid_x, mid_y))
-            add_edge(highway_edges, highway_edge_set, b_idx, mid_idx)
-            add_edge(highway_edges, highway_edge_set, mid_idx, target)
+            add_highway_edge(b_idx, mid_idx, "arterial")
+            add_highway_edge(mid_idx, target, "arterial")
 
-    # Ensure each motorway ring connects into broader highway corridors.
+    def add_motorway_ramp(gate_idx: int, target_idx: int, ring_nodes: List[int]) -> bool:
+        gx, gy = nodes[gate_idx]
+        tx, ty = nodes[target_idx]
+        cxr = sum(nodes[n][0] for n in ring_nodes) / len(ring_nodes)
+        cyr = sum(nodes[n][1] for n in ring_nodes) / len(ring_nodes)
+        rvx, rvy = gx - cxr, gy - cyr
+        tvx, tvy = tx - gx, ty - gy
+        if (rvx * tvx + rvy * tvy) <= 0:
+            return False
+        mid_x = clamp(gx + tvx * 0.46 + rvx * 0.10, x0 + safe_pad, x1 - safe_pad)
+        mid_y = clamp(gy + tvy * 0.46 + rvy * 0.10, y0 + safe_pad, y1 - safe_pad)
+        mid_idx = ensure_node(nodes, node_lookup, (mid_x, mid_y))
+        if math.dist(nodes[gate_idx], nodes[mid_idx]) < 30.0 or math.dist(nodes[mid_idx], nodes[target_idx]) < 30.0:
+            return False
+        ramp_class: RoadClass = "arterial"
+        if (
+            motorway_strength_t > 0.86
+            and 0.30 < core_t < 0.72
+            and (stable_mix(global_seed, 1982, gate_idx, target_idx) % 100) < 18
+        ):
+            ramp_class = "motorway"
+        ok1 = add_highway_edge(gate_idx, mid_idx, ramp_class)
+        ok2 = add_highway_edge(mid_idx, target_idx, ramp_class)
+        return ok1 and ok2
+
+    # Ensure each ring can connect into broader corridors, mostly as arterials.
     for ring_nodes in ring_nodes_by_ring:
         if not ring_nodes:
             continue
@@ -855,26 +1374,15 @@ def build_chunk_graph(
         gate_stride = max(1, len(ring_nodes) // 3)
         linked = 0
         for gate in ring_nodes[::gate_stride]:
-            near_targets = sorted(outer_candidates, key=lambda idx: math.dist(nodes[idx], nodes[gate]))[:10]
+            near_targets = nsmallest(8, outer_candidates, key=lambda idx: math.dist(nodes[idx], nodes[gate]))
             for target in near_targets:
                 dist = math.dist(nodes[gate], nodes[target])
                 if dist < CHUNK_SIZE * 0.10 or dist > CHUNK_SIZE * 0.46:
                     continue
-                # Prefer highway exits that run outward from ring center.
-                gx, gy = nodes[gate]
-                tx, ty = nodes[target]
-                cxr = sum(nodes[n][0] for n in ring_nodes) / len(ring_nodes)
-                cyr = sum(nodes[n][1] for n in ring_nodes) / len(ring_nodes)
-                rvx, rvy = gx - cxr, gy - cyr
-                tvx, tvy = tx - gx, ty - gy
-                if (rvx * tvx + rvy * tvy) <= 0:
-                    continue
-                if add_edge(highway_edges, highway_edge_set, gate, target):
-                    edge = (gate, target) if gate < target else (target, gate)
-                    motorway_edge_set.add(edge)
+                if add_motorway_ramp(gate, target, ring_nodes):
                     linked += 1
                     break
-            if linked >= 2:
+            if linked >= (1 if motorway_strength_t > 0.88 else 0):
                 break
 
     # Force every boundary highway anchor to join a major corridor.
@@ -886,20 +1394,33 @@ def build_chunk_graph(
         if degree_now.get(b_idx, 0) > 0:
             continue
         target = min(interior_candidates, key=lambda idx: math.dist(nodes[idx], nodes[b_idx]))
-        if add_edge(highway_edges, highway_edge_set, b_idx, target):
+        if add_highway_edge(b_idx, target, "arterial"):
             degree_now[b_idx] = 1
             degree_now[target] = degree_now.get(target, 0) + 1
 
-    def pick_side_anchor(side: str, lane_id: int = 0, target_t: float | None = None) -> int:
+    def pick_side_anchor(side: str, lane_id: int = 0, target_t: float | None = None, prefer_dry: bool = False) -> int:
         anchors = side_boundary[side]
         if not anchors:
             return center_idx
+        def anchor_is_dry(idx: int) -> bool:
+            e, w = ctx_sample_river_metrics(constraints, nodes[idx][0], nodes[idx][1])
+            return e > -w * 0.05
         if target_t is not None:
             if side in ("W", "E"):
                 target_y = y0 + target_t * CHUNK_SIZE
-                return min(anchors, key=lambda idx: abs(nodes[idx][1] - target_y))
+                ordered = sorted(anchors, key=lambda idx: (abs(nodes[idx][1] - target_y), idx))
+                if prefer_dry:
+                    dry = [idx for idx in ordered if anchor_is_dry(idx)]
+                    if dry:
+                        return dry[0]
+                return ordered[0]
             target_x = x0 + target_t * CHUNK_SIZE
-            return min(anchors, key=lambda idx: abs(nodes[idx][0] - target_x))
+            ordered = sorted(anchors, key=lambda idx: (abs(nodes[idx][0] - target_x), idx))
+            if prefer_dry:
+                dry = [idx for idx in ordered if anchor_is_dry(idx)]
+                if dry:
+                    return dry[0]
+            return ordered[0]
         if side == "W":
             pick_seed = stable_mix(global_seed, 943, 1, cx, cy, lane_id)
         elif side == "E":
@@ -908,49 +1429,107 @@ def build_chunk_graph(
             pick_seed = stable_mix(global_seed, 943, 2, cy, cx, lane_id)
         else:
             pick_seed = stable_mix(global_seed, 943, 2, cy + 1, cx, lane_id)
+        if prefer_dry:
+            dry = [idx for idx in anchors if anchor_is_dry(idx)]
+            if dry:
+                return dry[pick_seed % len(dry)]
         return anchors[pick_seed % len(anchors)]
 
     def promote_motorway(a: int, b: int) -> None:
-        edge = (a, b) if a < b else (b, a)
-        if edge in highway_edge_set or add_edge(highway_edges, highway_edge_set, a, b):
-            motorway_edge_set.add(edge)
+        add_highway_edge(a, b, "motorway")
 
-    def connect_motorway_through(side_a: str, side_b: str, lane_id: int, lane_target_t: float | None = None) -> None:
-        a = pick_side_anchor(side_a, lane_id=lane_id, target_t=lane_target_t)
-        b = pick_side_anchor(side_b, lane_id=lane_id, target_t=lane_target_t)
+    def connect_motorway_through(side_a: str, side_b: str, lane_id: int, lane_target_t: float | None = None) -> bool:
+        a = pick_side_anchor(side_a, lane_id=lane_id, target_t=lane_target_t, prefer_dry=True)
+        b = pick_side_anchor(side_b, lane_id=lane_id, target_t=lane_target_t, prefer_dry=True)
         ax, ay = nodes[a]
         bx, by = nodes[b]
         dx = bx - ax
         dy = by - ay
         seg_len = math.hypot(dx, dy)
         if seg_len < 1e-6:
-            return
+            return False
+        # Try direct corridor first for strongest continuity.
+        if add_highway_edge(a, b, "motorway"):
+            return True
         nx, ny = -dy / seg_len, dx / seg_len
         curve_rng = random.Random(stable_mix(global_seed, 944 + lane_id, cx, cy))
-        bend = curve_rng.uniform(-CHUNK_SIZE * 0.08, CHUNK_SIZE * 0.08)
+        bend_base = curve_rng.uniform(-CHUNK_SIZE * 0.03, CHUNK_SIZE * 0.03)
 
-        m1 = ensure_node(
-            nodes,
-            node_lookup,
-            (
-                clamp(ax + dx * 0.34 + nx * bend, x0 + 24.0, x1 - 24.0),
-                clamp(ay + dy * 0.34 + ny * bend, y0 + 24.0, y1 - 24.0),
-            ),
-        )
-        m2 = ensure_node(
-            nodes,
-            node_lookup,
-            (
-                clamp(ax + dx * 0.66 - nx * bend * 0.8, x0 + 24.0, x1 - 24.0),
-                clamp(ay + dy * 0.66 - ny * bend * 0.8, y0 + 24.0, y1 - 24.0),
-            ),
-        )
-        promote_motorway(a, m1)
-        promote_motorway(m1, m2)
-        promote_motorway(m2, b)
+        def rollback(edges_added: List[Edge]) -> None:
+            for u, v in reversed(edges_added):
+                key = (u, v) if u < v else (v, u)
+                if key not in highway_edge_set:
+                    continue
+                highway_edge_set.remove(key)
+                motorway_edge_set.discard(key)
+                bridge_edge_set.discard(key)
+                motorway_nodes.discard(u)
+                motorway_nodes.discard(v)
+                try:
+                    highway_edges.remove((u, v))
+                except ValueError:
+                    try:
+                        highway_edges.remove((v, u))
+                    except ValueError:
+                        pass
+
+        for bend_mul in (1.0, -1.0, 0.0, 0.6, -0.6):
+            bend = bend_base * bend_mul
+            m1 = ensure_node(
+                nodes,
+                node_lookup,
+                (
+                    clamp(ax + dx * 0.34 + nx * bend, x0 + 24.0, x1 - 24.0),
+                    clamp(ay + dy * 0.34 + ny * bend, y0 + 24.0, y1 - 24.0),
+                ),
+            )
+            m2 = ensure_node(
+                nodes,
+                node_lookup,
+                (
+                    clamp(ax + dx * 0.66 - nx * bend * 0.8, x0 + 24.0, x1 - 24.0),
+                    clamp(ay + dy * 0.66 - ny * bend * 0.8, y0 + 24.0, y1 - 24.0),
+                ),
+            )
+            created: List[Edge] = []
+            ok = True
+            for u, v in ((a, m1), (m1, m2), (m2, b)):
+                edge = (u, v) if u < v else (v, u)
+                was_new = edge not in highway_edge_set
+                if not add_highway_edge(u, v, "motorway"):
+                    ok = False
+                    break
+                if was_new:
+                    created.append(edge)
+            if ok:
+                return True
+            rollback(created)
+        return False
+
+    def motorway_through_exists(side_a: str, side_b: str) -> bool:
+        src = [idx for idx in side_boundary[side_a] if idx in motorway_nodes]
+        dst = set(idx for idx in side_boundary[side_b] if idx in motorway_nodes)
+        if not src or not dst:
+            return False
+        adjacency: Dict[int, Set[int]] = {}
+        for a_idx, b_idx in motorway_edge_set:
+            adjacency.setdefault(a_idx, set()).add(b_idx)
+            adjacency.setdefault(b_idx, set()).add(a_idx)
+        for start in src:
+            stack = [start]
+            seen = {start}
+            while stack:
+                cur = stack.pop()
+                if cur in dst:
+                    return True
+                for nxt in adjacency.get(cur, set()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+        return False
 
     def promote_arterial(a: int, b: int) -> None:
-        add_edge(highway_edges, highway_edge_set, a, b)
+        add_highway_edge(a, b, "arterial")
 
     def connect_arterial_through(side_a: str, side_b: str, lane_id: int, lane_target_t: float | None = None) -> None:
         a = pick_side_anchor(side_a, lane_id=lane_id, target_t=lane_target_t)
@@ -978,41 +1557,60 @@ def build_chunk_graph(
 
     # Hard continuity invariant: each chunk has a deterministic motorway that
     # enters and exits on opposite boundaries, producing through-corridors.
-    primary_axis = stable_mix(global_seed, 942, macro_cx, macro_cy) % 2
+    primary_axis = motorway_primary_axis(global_seed, macro_cx, macro_cy)
     if primary_axis == 0:
-        lane_t = 0.20 + 0.60 * ((stable_mix(global_seed, 951, 1, cy, 1) % 1000) / 999.0)
+        lane_t = motorway_lane_t(global_seed, 0, cx, cy, 1)
         connect_motorway_through("W", "E", 1, lane_target_t=lane_t)
         secondary_sides = ("N", "S")
         primary_sides = ("W", "E")
     else:
-        lane_t = 0.20 + 0.60 * ((stable_mix(global_seed, 951, 2, cx, 1) % 1000) / 999.0)
+        lane_t = motorway_lane_t(global_seed, 1, cx, cy, 1)
         connect_motorway_through("N", "S", 1, lane_target_t=lane_t)
         secondary_sides = ("W", "E")
         primary_sides = ("N", "S")
 
-    # Optional secondary corridor to avoid overly parallel mega-roads.
-    secondary_corridor_chance = int(18 + motorway_strength_t * 62)
+    # Optional secondary corridor, much rarer to avoid motorway overdraw.
+    secondary_corridor_chance = motorway_secondary_corridor_chance(motorway_strength_t)
     secondary_enabled = (stable_mix(global_seed, 946, macro_cx, macro_cy) % 100) < secondary_corridor_chance
     lane_t2 = 0.5
     if secondary_enabled:
         if secondary_sides == ("N", "S"):
-            lane_t2 = 0.20 + 0.60 * ((stable_mix(global_seed, 951, 2, cx, 2) % 1000) / 999.0)
+            lane_t2 = motorway_lane_t(global_seed, 1, cx, cy, 2)
         else:
-            lane_t2 = 0.20 + 0.60 * ((stable_mix(global_seed, 951, 1, cy, 2) % 1000) / 999.0)
+            lane_t2 = motorway_lane_t(global_seed, 0, cx, cy, 2)
         connect_motorway_through(secondary_sides[0], secondary_sides[1], 2, lane_target_t=lane_t2)
 
-    # Optional interchange-like motorway connector between primary and
-    # secondary backbone directions at macro scale.
-    if secondary_enabled and (stable_mix(global_seed, 947, macro_cx, macro_cy) % 100) < int(14 + motorway_strength_t * 26):
-        a = pick_side_anchor(primary_sides[0], lane_id=3, target_t=lane_t)
-        b = pick_side_anchor(secondary_sides[0], lane_id=3, target_t=lane_t2)
-        ax, ay = nodes[a]
-        bx, by = nodes[b]
-        mx = clamp((ax + bx) * 0.5 + (by - ay) * 0.08, x0 + 20.0, x1 - 20.0)
-        my = clamp((ay + by) * 0.5 - (bx - ax) * 0.08, y0 + 20.0, y1 - 20.0)
-        mid = ensure_node(nodes, node_lookup, (mx, my))
-        promote_motorway(a, mid)
-        promote_motorway(mid, b)
+    # Radial motorway tendency toward global city center for a more realistic
+    # metropolitan pattern (London-like radial emphasis).
+    if motorway_strength_t > 0.55 and core_t > 0.18:
+        dx_city = city_cx - chunk_center[0]
+        dy_city = city_cy - chunk_center[1]
+        if abs(dx_city) >= abs(dy_city):
+            radial_lane_t = clamp((city_cy - y0) / CHUNK_SIZE, 0.12, 0.88)
+            if primary_sides != ("W", "E"):
+                connect_motorway_through("W", "E", 30, lane_target_t=radial_lane_t)
+        else:
+            radial_lane_t = clamp((city_cx - x0) / CHUNK_SIZE, 0.12, 0.88)
+            if primary_sides != ("N", "S"):
+                connect_motorway_through("N", "S", 30, lane_target_t=radial_lane_t)
+
+    # Continuity hardening: retry deterministic variants until an opposite-side
+    # motorway path exists on the primary corridor axis.
+    if not motorway_through_exists(primary_sides[0], primary_sides[1]):
+        for rid, dt in enumerate((0.0, -0.12, 0.12, -0.22, 0.22)):
+            retry_t = clamp(lane_t + dt, 0.10, 0.90)
+            if connect_motorway_through(primary_sides[0], primary_sides[1], 70 + rid, lane_target_t=retry_t):
+                if motorway_through_exists(primary_sides[0], primary_sides[1]):
+                    break
+    if not motorway_through_exists(primary_sides[0], primary_sides[1]):
+        fallback_axes = [primary_sides, secondary_sides]
+        for axis_idx, (sa, sb) in enumerate(fallback_axes):
+            if motorway_through_exists(sa, sb):
+                continue
+            for tid, t in enumerate((0.5, 0.32, 0.68, 0.18, 0.82)):
+                if connect_motorway_through(sa, sb, 120 + axis_idx * 10 + tid, lane_target_t=t):
+                    if motorway_through_exists(sa, sb):
+                        break
 
     # Arterial backbone infill: deterministic through-corridors between motorways.
     arterial_lane_count = 2 + (1 if core_t > 0.45 else 0) + (1 if core_t > 0.75 else 0)
@@ -1028,6 +1626,9 @@ def build_chunk_graph(
             connect_arterial_through("W", "E", 10 + i, lane_target_t=lane_ta)
         lane_tb = 0.14 + 0.72 * ((stable_mix(global_seed, 961, 2, cx, 0) % 1000) / 999.0)
         connect_arterial_through("N", "S", 20, lane_target_t=lane_tb)
+
+    # No forced bridge portals/support roads: motorways naturally become bridges when intersecting water.
+    stage_t0 = mark_stage("motorway_arterial_backbone", stage_t0)
 
     grid_weight, spacing, organic_curvature = sample_district_profile(global_seed, cx, cy)
     grid_weight = clamp(grid_weight * (0.78 + 0.34 * core_t), 0.08, 0.92)
@@ -1046,7 +1647,14 @@ def build_chunk_graph(
         if x0 + safe_pad < x < x1 - safe_pad and y0 + safe_pad < y < y1 - safe_pad and degree.get(idx, 0) <= 3:
             candidates.append(idx)
     rng.shuffle(candidates)
-    access_target = max(3, min(8, int(2 + len(candidates) * (0.16 + 0.08 * organic_weight))))
+    # Deterministic quota for local-major attachment points.
+    access_target = max(
+        2,
+        min(
+            8,
+            int(2 + len(candidates) * (0.12 + 0.08 * inner_zone_t + 0.06 * core_zone_t + 0.04 * organic_weight)),
+        ),
+    )
     access_indices = set(candidates[:access_target]) if candidates else {center_idx}
     for ring_nodes in ring_nodes_by_ring:
         if not ring_nodes:
@@ -1067,7 +1675,7 @@ def build_chunk_graph(
         cached = land_cache.get(key)
         if cached is not None:
             return cached
-        value = sample_land_multiplier(global_seed, x, y, constraint_strength, river_rarity, river_complexity)
+        value = sample_land_multiplier_ctx(constraints, x, y, constraint_strength)
         land_cache[key] = value
         return value
 
@@ -1130,24 +1738,30 @@ def build_chunk_graph(
             return False
         if road_class not in ("collector",) and land_weight < 0.45 and rng.random() > (0.25 + land_weight * 1.3):
             return False
+        seg_len = math.dist(nodes[a], nodes[b])
+        if road_class == "residential":
+            if seg_len > (90.0 + 65.0 * core_zone_t):
+                return False
+            # Keep major-road attachment hierarchy clear: residential edges should
+            # not directly span from major access anchors.
+            if (a in access_indices or b in access_indices) and seg_len > (55.0 + 35.0 * inner_zone_t):
+                return False
+        elif road_class == "collector":
+            if seg_len > (220.0 + 90.0 * suburb_zone_t):
+                return False
         allow_access = (a in access_indices or b in access_indices) and math.dist(nodes[a], nodes[b]) <= 220.0
         if not allow_access and crosses_highway(nodes, a, b, highway_edges, access_indices):
             return False
 
         a_pt, b_pt = nodes[a], nodes[b]
-        if edge_crosses_river(global_seed, a_pt, b_pt, river_rarity, river_complexity):
-            mid_x = (a_pt[0] + b_pt[0]) * 0.5
-            if road_class != "collector" or not is_bridge_crossing_allowed(
-                global_seed, mid_x, river_rarity, river_complexity
-            ):
-                return False
+        if ctx_edge_crosses_river(constraints, a_pt, b_pt):
+            # Locals are never allowed to cross rivers.
+            return False
         for c, d in candidate_local_segments(a_pt, b_pt):
             if a in (c, d) or b in (c, d):
                 continue
             c_pt, d_pt = nodes[c], nodes[d]
-            if segments_intersect(a_pt, b_pt, c_pt, d_pt):
-                return False
-            if segment_min_distance(a_pt, b_pt, c_pt, d_pt) < local_clearance:
+            if segment_within_distance(a_pt, b_pt, c_pt, d_pt, local_clearance):
                 return False
 
         if not add_edge(local_edges, local_edge_set, a, b):
@@ -1202,7 +1816,8 @@ def build_chunk_graph(
                 node_land[idx] = get_land(ptx, pty)
 
     # Superblock-first local scaffold: add coarse collector spines first.
-    super_stride = max(4, min(7, int(round(6.2 - 2.0 * core_t))))
+    # District-aware superblock size: tighter in core, larger in suburbs.
+    super_stride = max(4, min(8, int(round(6.4 - 2.2 * core_zone_t + 1.1 * suburb_zone_t))))
     super_x_ix = [ix for ix, (kx, _) in enumerate(x_lines) if kx % super_stride == 0]
     super_y_ix = [iy for iy, (ky, _) in enumerate(y_lines) if ky % super_stride == 0]
     if not super_x_ix and x_lines:
@@ -1229,7 +1844,7 @@ def build_chunk_graph(
     super_nodes = list(super_node_set)
     if super_nodes:
         for access in list(access_indices):
-            nearest_super = sorted(super_nodes, key=lambda idx: math.dist(nodes[idx], nodes[access]))[:12]
+            nearest_super = nsmallest(12, super_nodes, key=lambda idx: math.dist(nodes[idx], nodes[access]))
             for target in nearest_super:
                 if math.dist(nodes[access], nodes[target]) <= 300.0 and try_add_local_edge(access, target, "collector"):
                     break
@@ -1241,11 +1856,11 @@ def build_chunk_graph(
     for iy in super_y_ix:
         near_super_y.update((iy - 1, iy, iy + 1))
 
-    h_keep = clamp((0.78 + 0.12 * grid_weight) * (0.76 + 0.40 * density_t), 0.30, 0.99)
-    v_keep = clamp((0.78 + 0.12 * grid_weight) * (0.76 + 0.40 * density_t), 0.30, 0.99)
-    h_keep *= 0.82 + 0.28 * core_t
-    v_keep *= 0.82 + 0.28 * core_t
-    diag_keep = 0.02 + 0.05 * (1.0 - grid_weight)
+    h_keep = clamp((0.78 + 0.12 * grid_weight) * (0.74 + 0.42 * density_t), 0.25, 0.99)
+    v_keep = clamp((0.78 + 0.12 * grid_weight) * (0.74 + 0.42 * density_t), 0.25, 0.99)
+    h_keep *= 0.76 + 0.34 * core_zone_t
+    v_keep *= 0.76 + 0.34 * core_zone_t
+    diag_keep = 0.012 + 0.025 * inner_zone_t + 0.015 * (1.0 - grid_weight)
     for ix in range(len(x_lines)):
         for iy in range(len(y_lines)):
             a = grid_idx[(ix, iy)]
@@ -1268,16 +1883,20 @@ def build_chunk_graph(
             if iy + 1 < len(y_lines) and cell_rng.random() < v_local_keep:
                 edge_class = "collector" if ix in super_x_ix and cell_rng.random() < 0.4 else "residential"
                 try_add_local_edge(a, grid_idx[(ix, iy + 1)], edge_class)
-            if ix + 2 < len(x_lines) and cell_rng.random() < 0.04:
+            if ix + 2 < len(x_lines) and cell_rng.random() < (0.015 + 0.03 * inner_zone_t):
                 try_add_local_edge(a, grid_idx[(ix + 2, iy)], "collector" if iy in near_super_y else "residential")
-            if iy + 2 < len(y_lines) and cell_rng.random() < 0.04:
+            if iy + 2 < len(y_lines) and cell_rng.random() < (0.015 + 0.03 * inner_zone_t):
                 try_add_local_edge(a, grid_idx[(ix, iy + 2)], "collector" if ix in near_super_x else "residential")
             if ix + 1 < len(x_lines) and iy + 1 < len(y_lines) and cell_rng.random() < diag_keep:
                 try_add_local_edge(a, grid_idx[(ix + 1, iy + 1)])
             if ix + 1 < len(x_lines) and iy - 1 >= 0 and cell_rng.random() < diag_keep:
                 try_add_local_edge(a, grid_idx[(ix + 1, iy - 1)])
 
-    organic_paths = int((10 + organic_weight * 18) * (0.62 + 0.48 * density_t) * (0.75 + 0.55 * core_t))
+    organic_paths = int(
+        (8 + organic_weight * (10 + 18 * suburb_zone_t))
+        * (0.56 + 0.44 * density_t)
+        * (0.70 + 0.40 * inner_zone_t + 0.25 * suburb_zone_t)
+    )
     source_pool = list(grid_nodes)
     for _ in range(organic_paths):
         if source_pool and rng.random() < 0.85:
@@ -1311,11 +1930,35 @@ def build_chunk_graph(
                 if math.dist(nodes[prev], nodes[probe]) < 34:
                     try_add_local_edge(prev, probe)
 
+    # Suburban texture: sparse loops/branches to avoid pure orthogonal repetition.
+    if suburb_zone_t > 0.2 and grid_nodes:
+        loop_count = int(3 + 9 * suburb_zone_t)
+        for lid in range(loop_count):
+            center_pick = grid_nodes[stable_mix(global_seed, 1731, cx, cy, lid) % len(grid_nodes)]
+            near = nsmallest(7, grid_nodes, key=lambda idx: math.dist(nodes[idx], nodes[center_pick]))
+            if len(near) < 4:
+                continue
+            ring = sorted(near[:4])
+            try_add_local_edge(ring[0], ring[1], "residential")
+            try_add_local_edge(ring[1], ring[2], "residential")
+            try_add_local_edge(ring[2], ring[3], "residential")
+            if stable_mix(global_seed, 1732, cx, cy, lid) % 100 < int(45 + 40 * suburb_zone_t):
+                try_add_local_edge(ring[3], ring[0], "residential")
+            if stable_mix(global_seed, 1733, cx, cy, lid) % 100 < int(38 + 30 * suburb_zone_t):
+                tail_src = ring[stable_mix(global_seed, 1734, cx, cy, lid) % len(ring)]
+                tail_target = near[-1]
+                if tail_target != tail_src:
+                    try_add_local_edge(tail_src, tail_target, "residential")
+
     local_candidates = list(set(grid_nodes + source_pool + super_nodes))
     for access in access_indices:
         if not local_candidates:
             break
-        nearest = sorted(local_candidates, key=lambda idx: math.dist(nodes[idx], nodes[access]))[: max(6, int(6 + 4 * density_t))]
+        nearest = nsmallest(
+            max(6, int(6 + 4 * density_t)),
+            local_candidates,
+            key=lambda idx: math.dist(nodes[idx], nodes[access]),
+        )
         for target in nearest:
             if target == access:
                 continue
@@ -1388,7 +2031,7 @@ def build_chunk_graph(
             source_budget = sources[: min(24, len(sources))]
             feeder_candidates: List[Tuple[float, int, int]] = []
             for a in source_budget:
-                nearest_highways = sorted(highway_nodes, key=lambda b: (math.dist(nodes[a], nodes[b]), b))[:12]
+                nearest_highways = nsmallest(12, highway_nodes, key=lambda b: (math.dist(nodes[a], nodes[b]), b))
                 for b in nearest_highways:
                     d = math.dist(nodes[a], nodes[b])
                     if d <= feeder_max_dist:
@@ -1441,6 +2084,7 @@ def build_chunk_graph(
         if not changed:
             break
 
+    stage_t0 = mark_stage("local_network", stage_t0)
     rail_strength_t = clamp(rail_strength / 100.0, 0.0, 1.0)
     station_density_t = clamp(station_density / 100.0, 0.0, 1.0)
     rail_edges: List[Edge] = []
@@ -1501,6 +2145,14 @@ def build_chunk_graph(
         if a == b:
             return False
         if math.dist(nodes[a], nodes[b]) < 30.0:
+            return False
+        a_pt = nodes[a]
+        b_pt = nodes[b]
+        a_edge, a_width = ctx_sample_river_metrics(constraints, a_pt[0], a_pt[1])
+        b_edge, b_width = ctx_sample_river_metrics(constraints, b_pt[0], b_pt[1])
+        crosses_river = ctx_edge_crosses_river(constraints, a_pt, b_pt)
+        if crosses_river:
+            # Keep rivers as strong barriers for rail in this mode.
             return False
         if rail_crossing_blocked(a, b, allow_major_crossings=allow_major_crossings):
             return False
@@ -1570,7 +2222,7 @@ def build_chunk_graph(
                 comp_nodes = sorted(comp, key=lambda idx: (nodes[idx][0], nodes[idx][1]))
                 bridge_candidates: List[Tuple[float, int, int]] = []
                 for a in comp_nodes[: min(28, len(comp_nodes))]:
-                    nearest = sorted(main_nodes, key=lambda b: math.dist(nodes[a], nodes[b]))[:10]
+                    nearest = nsmallest(10, main_nodes, key=lambda b: math.dist(nodes[a], nodes[b]))
                     for b in nearest:
                         d = math.dist(nodes[a], nodes[b])
                         if d <= CHUNK_SIZE * 0.95:
@@ -1631,13 +2283,13 @@ def build_chunk_graph(
 
     macro_rcx = cx // 5
     macro_rcy = cy // 5
-    rail_axis = stable_mix(global_seed, 2420, macro_rcx, macro_rcy) % 2
+    rail_axis = rail_macro_axis(global_seed, macro_rcx, macro_rcy)
     if rail_axis == 0:
-        lane_t = 0.16 + 0.68 * ((stable_mix(global_seed, 2421, 1, cy) % 1000) / 999.0)
+        lane_t = rail_lane_t(global_seed, rail_axis, cx, cy)
         connect_regional_through("W", "E", 1, lane_t)
         secondary_sides = ("N", "S")
     else:
-        lane_t = 0.16 + 0.68 * ((stable_mix(global_seed, 2421, 2, cx) % 1000) / 999.0)
+        lane_t = rail_lane_t(global_seed, rail_axis, cx, cy)
         connect_regional_through("N", "S", 1, lane_t)
         secondary_sides = ("W", "E")
 
@@ -1657,11 +2309,10 @@ def build_chunk_graph(
     # Hub fan-out should be rare and macro-scale, not every chunk.
     central_rail_hub: int | None = None
     hub_cell = 8
-    hub_macro_x = math.floor(cx / hub_cell)
-    hub_macro_y = math.floor(cy / hub_cell)
-    hub_cx = hub_macro_x * hub_cell + (stable_mix(global_seed, 2430, hub_macro_x, hub_macro_y) % hub_cell)
-    hub_cy = hub_macro_y * hub_cell + (stable_mix(global_seed, 2431, hub_macro_x, hub_macro_y) % hub_cell)
-    is_hub_chunk = (cx == hub_cx and cy == hub_cy and rail_strength_t >= 0.35)
+    is_hub_chunk, hub_cx, hub_cy = rail_hub_chunk(global_seed, cx, cy, hub_cell=hub_cell)
+    hub_macro_x = math.floor(hub_cx / hub_cell)
+    hub_macro_y = math.floor(hub_cy / hub_cell)
+    is_hub_chunk = is_hub_chunk and rail_strength_t >= 0.35
 
     if is_hub_chunk:
         hub_rng = random.Random(stable_mix(global_seed, 2432, hub_macro_x, hub_macro_y))
@@ -1722,7 +2373,7 @@ def build_chunk_graph(
                 break
             src = regional_sorted[stable_mix(global_seed, 2434, cx, cy, fidx) % len(regional_sorted)]
             desired = 180.0 + 260.0 * ((stable_mix(global_seed, 2435, cx, cy, fidx) % 1000) / 999.0)
-            candidates = sorted(feeder_targets, key=lambda n: abs(math.dist(nodes[src], nodes[n]) - desired))
+            candidates = nsmallest(18, feeder_targets, key=lambda n: abs(math.dist(nodes[src], nodes[n]) - desired))
             for cand in candidates[:18]:
                 d = math.dist(nodes[src], nodes[cand])
                 if 140.0 <= d <= 520.0 and add_rail_edge(src, cand, "commuter_rail"):
@@ -1818,15 +2469,126 @@ def build_chunk_graph(
             if (stable_mix(global_seed, 2452, node_idx) % 100) < keep:
                 add_station(node_idx, "local_stop", min_spacing=140.0 - 55.0 * station_density_t)
 
+    stage_t0 = mark_stage("rail_and_stations", stage_t0)
+
+    def cleanup_local_topology() -> None:
+        if not ENABLE_SPRINT1_GEOMETRY_CLEANUP:
+            return
+
+        min_seg = max(8.0, LOCAL_MIN_SEGMENT_LENGTH)
+        acute_limit = math.radians(max(8.0, LOCAL_MIN_INTERSECTION_ANGLE_DEG))
+
+        def remove_local_edge(a_idx: int, b_idx: int) -> bool:
+            key = (a_idx, b_idx) if a_idx < b_idx else (b_idx, a_idx)
+            if key not in local_edge_set:
+                return False
+            local_edge_set.remove(key)
+            local_edge_class.pop(key, None)
+            try:
+                local_edges.remove((a_idx, b_idx))
+            except ValueError:
+                try:
+                    local_edges.remove((b_idx, a_idx))
+                except ValueError:
+                    pass
+            return True
+
+        def edge_length(a_idx: int, b_idx: int) -> float:
+            return math.dist(nodes[a_idx], nodes[b_idx])
+
+        for _ in range(3):
+            adj: Dict[int, Set[int]] = {}
+            for a_idx, b_idx in local_edges:
+                adj.setdefault(a_idx, set()).add(b_idx)
+                adj.setdefault(b_idx, set()).add(a_idx)
+            degree = {idx: len(nbrs) for idx, nbrs in adj.items()}
+            changed = False
+
+            # Remove tiny sliver edges with weak support.
+            for a_idx, b_idx in sorted(local_edge_set):
+                if edge_length(a_idx, b_idx) > min_seg * 0.62:
+                    continue
+                if degree.get(a_idx, 0) <= 2 or degree.get(b_idx, 0) <= 2:
+                    if remove_local_edge(a_idx, b_idx):
+                        changed = True
+            if changed:
+                continue
+
+            # Prune acute dead-end stubs.
+            for leaf in sorted(idx for idx, d in degree.items() if d == 1):
+                parent = next(iter(adj.get(leaf, set())), None)
+                if parent is None or degree.get(parent, 0) < 2:
+                    continue
+                lx, ly = nodes[leaf]
+                px, py = nodes[parent]
+                v_leaf = (lx - px, ly - py)
+                llen = math.hypot(v_leaf[0], v_leaf[1])
+                if llen < 1e-6:
+                    continue
+                v_leaf = (v_leaf[0] / llen, v_leaf[1] / llen)
+                best_angle = math.pi
+                for nbr in sorted(adj[parent]):
+                    if nbr == leaf:
+                        continue
+                    nx, ny = nodes[nbr]
+                    v = (nx - px, ny - py)
+                    vlen = math.hypot(v[0], v[1])
+                    if vlen < 1e-6:
+                        continue
+                    v = (v[0] / vlen, v[1] / vlen)
+                    dot = clamp(v_leaf[0] * v[0] + v_leaf[1] * v[1], -1.0, 1.0)
+                    ang = math.acos(dot)
+                    if ang < best_angle:
+                        best_angle = ang
+                if best_angle < acute_limit and edge_length(leaf, parent) < min_seg * 1.25:
+                    if remove_local_edge(leaf, parent):
+                        changed = True
+                        break
+            if changed:
+                continue
+
+            # Reduce high-degree local nodes toward T-junction topology.
+            for node_idx in sorted(idx for idx, d in degree.items() if d >= 4):
+                candidates: List[Tuple[float, int]] = []
+                for nbr in sorted(adj[node_idx]):
+                    key = (node_idx, nbr) if node_idx < nbr else (nbr, node_idx)
+                    rclass = local_edge_class.get(key, "residential")
+                    if rclass == "collector":
+                        continue
+                    candidates.append((edge_length(node_idx, nbr), nbr))
+                if not candidates:
+                    continue
+                _, drop = min(candidates, key=lambda t: (t[0], t[1]))
+                if remove_local_edge(node_idx, drop):
+                    changed = True
+                    break
+            if not changed:
+                break
+
+    cleanup_local_topology()
+    stage_t0 = mark_stage("topology_cleanup", stage_t0)
+
     classed_highways: List[ClassedEdge] = []
     for a, b in highway_edges:
         edge = (a, b) if a < b else (b, a)
-        road_class: RoadClass = "motorway" if edge in motorway_edge_set else "arterial"
+        if edge in motorway_edge_set:
+            road_class = "motorway_bridge" if edge in bridge_edge_set else "motorway"
+        else:
+            road_class = "arterial_bridge" if edge in bridge_edge_set else "arterial"
         classed_highways.append((a, b, road_class))
-    classed_locals: List[ClassedEdge] = [(a, b, local_edge_class.get((a, b) if a < b else (b, a), "residential")) for a, b in local_edges]
+    classed_locals: List[ClassedEdge] = []
+    for a, b in local_edges:
+        edge = (a, b) if a < b else (b, a)
+        base = local_edge_class.get(edge, "residential")
+        if base == "collector" and edge in bridge_edge_set:
+            base = "collector_bridge"
+        classed_locals.append((a, b, base))
     classed_rails: List[ClassedRailEdge] = [
         (a, b, rail_edge_class.get((a, b) if a < b else (b, a), "commuter_rail")) for a, b in rail_edges
     ]
+    stage_t0 = mark_stage("classify_finalize", stage_t0)
+    _LAST_STAGE_TIMINGS_MS.clear()
+    _LAST_STAGE_TIMINGS_MS.update(stage_timings)
     return nodes, classed_highways, classed_locals, classed_rails, stations
 
 
@@ -1914,3 +2676,87 @@ def prune_far_chunks(
             to_delete.append((tx, ty))
     for key in to_delete:
         del chunk_cache[key]
+
+
+# Compatibility facade bindings for extracted generation components.
+from .generation_boundaries import (  # noqa: E402
+    boundary_anchors as _boundary_anchors,
+    city_center as _city_center,
+    get_chunk_boundary_points as _get_chunk_boundary_points,
+    get_local_boundary_points as _get_local_boundary_points,
+    local_boundary_anchors as _local_boundary_anchors,
+    sample_city_centrality as _sample_city_centrality,
+    sample_district_profile as _sample_district_profile,
+)
+from .generation_constraints import (  # noqa: E402
+    sample_land_multiplier as _sample_land_multiplier,
+    sample_land_multiplier_ctx as _sample_land_multiplier_ctx,
+    sample_park_multiplier as _sample_park_multiplier,
+)
+from .generation_locals import (  # noqa: E402
+    chunk_debug_stats as _chunk_debug_stats,
+    crosses_highway as _crosses_highway,
+    local_components as _local_components,
+    point_segment_distance as _point_segment_distance_public,
+    segment_min_distance as _segment_min_distance,
+    segment_within_distance as _segment_within_distance,
+)
+from .generation_rail import rail_boundary_anchors as _rail_boundary_anchors  # noqa: E402
+from .generation_runtime import (  # noqa: E402
+    ensure_visible_chunks as _ensure_visible_chunks,
+    get_visible_chunks as _get_visible_chunks,
+    prune_far_chunks as _prune_far_chunks,
+    visible_world_rect as _visible_world_rect,
+)
+from .generation_water import (  # noqa: E402
+    bridge_node_for_crossing as _bridge_node_for_crossing,
+    bridge_tangent_for_node as _bridge_tangent_for_node,
+    build_constraint_context as _build_constraint_context,
+    ctx_bridge_tangent_for_node as _ctx_bridge_tangent_for_node,
+    ctx_edge_crosses_river as _ctx_edge_crosses_river,
+    ctx_sample_river_metrics as _ctx_sample_river_metrics,
+    edge_crosses_river as _edge_crosses_river,
+    get_bridge_nodes as _get_bridge_nodes,
+    get_water_features as _get_water_features,
+    is_bridge_crossing_allowed as _is_bridge_crossing_allowed,
+    sample_river_metrics as _sample_river_metrics,
+    water_channel_width_at_progress as _water_channel_width_at_progress,
+)
+
+boundary_anchors = _boundary_anchors
+rail_boundary_anchors = _rail_boundary_anchors
+get_chunk_boundary_points = _get_chunk_boundary_points
+local_boundary_anchors = _local_boundary_anchors
+get_local_boundary_points = _get_local_boundary_points
+sample_district_profile = _sample_district_profile
+city_center = _city_center
+sample_city_centrality = _sample_city_centrality
+
+build_constraint_context = _build_constraint_context
+get_water_features = _get_water_features
+water_channel_width_at_progress = _water_channel_width_at_progress
+sample_river_metrics = _sample_river_metrics
+edge_crosses_river = _edge_crosses_river
+get_bridge_nodes = _get_bridge_nodes
+is_bridge_crossing_allowed = _is_bridge_crossing_allowed
+bridge_node_for_crossing = _bridge_node_for_crossing
+bridge_tangent_for_node = _bridge_tangent_for_node
+ctx_sample_river_metrics = _ctx_sample_river_metrics
+ctx_edge_crosses_river = _ctx_edge_crosses_river
+ctx_bridge_tangent_for_node = _ctx_bridge_tangent_for_node
+
+sample_park_multiplier = _sample_park_multiplier
+sample_land_multiplier = _sample_land_multiplier
+sample_land_multiplier_ctx = _sample_land_multiplier_ctx
+
+crosses_highway = _crosses_highway
+local_components = _local_components
+point_segment_distance = _point_segment_distance_public
+segment_within_distance = _segment_within_distance
+segment_min_distance = _segment_min_distance
+chunk_debug_stats = _chunk_debug_stats
+
+visible_world_rect = _visible_world_rect
+get_visible_chunks = _get_visible_chunks
+ensure_visible_chunks = _ensure_visible_chunks
+prune_far_chunks = _prune_far_chunks

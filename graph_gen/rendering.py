@@ -21,8 +21,11 @@ from .geometry import clamp, world_to_screen
 # Class-aware visual style for Sprint 2 hierarchy rendering.
 ROAD_COLORS: Dict[RoadClass, Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int] | None]] = {
     "motorway": ((170, 122, 57), (247, 205, 124), (255, 232, 166)),
+    "motorway_bridge": ((128, 102, 68), (250, 226, 186), (255, 245, 220)),
     "arterial": ((86, 98, 116), (182, 197, 219), None),
+    "arterial_bridge": ((76, 90, 110), (206, 226, 246), (236, 248, 255)),
     "collector": ((98, 108, 124), (205, 214, 226), None),
+    "collector_bridge": ((88, 101, 118), (214, 234, 248), None),
     "residential": ((90, 98, 112), (176, 184, 196), None),
 }
 RAIL_COLORS: Dict[RailClass, Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = {
@@ -37,11 +40,22 @@ def class_widths(road_class: RoadClass, zoom: float) -> Tuple[int, int, int]:
         outer = max(core + 2, int(4.2 * zoom))
         center = max(1, int(core * 0.45))
         return outer, core, center
+    if road_class == "motorway_bridge":
+        core = max(2, int(2.65 * zoom))
+        outer = max(core + 2, int(4.6 * zoom))
+        center = max(1, int(core * 0.36))
+        return outer, core, center
     if road_class == "arterial":
         core = max(2, int(1.9 * zoom))
         outer = max(core + 1, int(3.1 * zoom))
-        return outer, core, 0
-    if road_class == "collector":
+        center = 0
+        return outer, core, center
+    if road_class == "arterial_bridge":
+        core = max(2, int(2.05 * zoom))
+        outer = max(core + 1, int(3.35 * zoom))
+        center = max(1, int(core * 0.42))
+        return outer, core, center
+    if road_class in ("collector", "collector_bridge"):
         core = max(1, int(1.45 * zoom))
         outer = max(core + 1, int(2.55 * zoom))
         return outer, core, 0
@@ -86,7 +100,10 @@ def segment_outside_view(sx1: float, sy1: float, sx2: float, sy2: float) -> bool
 
 
 def should_draw_local_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoom: float, road_class: RoadClass) -> bool:
-    if road_class == "collector":
+    if road_class in ("collector_bridge",):
+        if zoom >= 0.42:
+            return True
+    if road_class in ("collector", "collector_bridge"):
         if zoom >= 0.52:
             return True
     else:
@@ -95,7 +112,7 @@ def should_draw_local_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoo
     x1, y1 = nodes[a]
     x2, y2 = nodes[b]
     screen_len = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 * zoom
-    if road_class == "collector":
+    if road_class in ("collector", "collector_bridge"):
         if zoom < 0.3:
             return screen_len >= 1.5
         if zoom < 0.45:
@@ -108,6 +125,21 @@ def should_draw_local_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoo
     if zoom < 0.6:
         return screen_len >= 1.5
     return screen_len >= 1.15
+
+
+def should_draw_highway_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoom: float, road_class: RoadClass) -> bool:
+    if road_class in ("motorway_bridge", "arterial_bridge"):
+        if zoom >= 0.12:
+            return True
+    else:
+        if zoom >= 0.16:
+            return True
+    x1, y1 = nodes[a]
+    x2, y2 = nodes[b]
+    screen_len = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 * zoom
+    if road_class in ("motorway", "motorway_bridge"):
+        return screen_len >= (2.0 if zoom < 0.14 else 1.2)
+    return screen_len >= (2.4 if zoom < 0.14 else 1.5)
 
 
 def should_draw_rail_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoom: float, rail_class: RailClass) -> bool:
@@ -124,9 +156,9 @@ def should_draw_rail_edge(nodes: List[Tuple[float, float]], a: int, b: int, zoom
 
 
 def _road_class_visible(road_class: RoadClass, visibility: Dict[str, bool]) -> bool:
-    if road_class == "motorway":
+    if road_class in ("motorway", "motorway_bridge"):
         return visibility.get("highways", True)
-    if road_class in ("arterial", "collector"):
+    if road_class in ("arterial", "collector", "arterial_bridge", "collector_bridge"):
         return visibility.get("big_roads", True)
     return visibility.get("small_roads", True)
 
@@ -272,6 +304,8 @@ def build_chunk_surface(
     for a, b, road_class in highway_edges:
         if not _road_class_visible(road_class, visibility):
             continue
+        if not should_draw_highway_edge(nodes, a, b, zoom, road_class):
+            continue
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]
         sx1 = (x1 - chunk_x) * zoom + pad
@@ -341,6 +375,8 @@ def draw_chunk_lines(
 
     for a, b, road_class in highway_edges:
         if not _road_class_visible(road_class, visibility):
+            continue
+        if not should_draw_highway_edge(nodes, a, b, zoom, road_class):
             continue
         x1, y1 = nodes[a]
         x2, y2 = nodes[b]

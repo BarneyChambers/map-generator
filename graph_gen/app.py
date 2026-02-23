@@ -1,3 +1,5 @@
+import os
+import time
 from typing import Dict, List, Optional, Tuple
 
 import pygame
@@ -25,7 +27,7 @@ from .config import (
     WIDTH,
     ChunkData,
 )
-from .generation import build_chunk_graph, chunk_debug_stats, get_visible_chunks, prune_far_chunks
+from .generation import build_chunk_graph, chunk_debug_stats, get_last_stage_timings_ms, get_visible_chunks, prune_far_chunks
 from .geometry import chunk_coords_for_world, clamp, screen_to_world
 from .rendering import (
     build_chunk_surface,
@@ -39,6 +41,12 @@ from .rendering import (
     slider_x_to_value,
 )
 from .workers import ChunkWorkerPool
+
+
+def _startup_log(message: str) -> None:
+    if os.environ.get("GRAPH_GEN_STARTUP_LOG", "1") == "1":
+        ts = time.strftime("%H:%M:%S")
+        print(f"[graph-gen startup {ts}] {message}", flush=True)
 
 
 def parse_seed(text: str, fallback: int) -> int:
@@ -76,9 +84,16 @@ def _avg_chunk_stats(chunk_cache: Dict[Tuple[int, int], ChunkData], visible_chun
 
 
 def main() -> None:
-    pygame.init()
+    _startup_log("main() entered")
+    # Full pygame.init() can hang in some WSL environments (audio/input backends).
+    # We only need display + font for this app.
+    pygame.display.init()
+    pygame.font.init()
+    _startup_log("pygame display/font init complete")
     pygame.display.set_caption("Infinite Highway Graph Generator")
+    _startup_log("creating display surface")
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
+    _startup_log("display surface created")
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("Arial", 28)
     small_font = pygame.font.SysFont("Arial", 18)
@@ -139,7 +154,9 @@ def main() -> None:
     post_motion_burst = 0
     was_moving = False
     show_perf_hud = SHOW_PERF_HUD
+    _startup_log("initializing worker pool")
     worker_pool = ChunkWorkerPool()
+    _startup_log("worker pool initialized")
 
     gen_latencies_ms: List[float] = []
     perf_stats = {"submitted": 0, "completed": 0, "visible": 0, "missing_chunks": 0, "missing_surfaces": 0}
@@ -164,28 +181,6 @@ def main() -> None:
         chunk_surface_cache.clear()
         surface_zoom = zoom
         current_surface_zoom_key += 1
-        center_world = screen_to_world(WIDTH * 0.5, (HEIGHT + UI_HEIGHT) * 0.5, zoom, offset_x, offset_y)
-        cx, cy = chunk_coords_for_world(center_world[0], center_world[1])
-        chunk_data = build_chunk_graph(
-            current_seed,
-            cx,
-            cy,
-            slider_values["circles"],
-            slider_values["density"],
-            slider_values["motorway"],
-            slider_values["constraint"],
-            slider_values["rivers"],
-            slider_values["river_complexity"],
-            slider_values["rail_strength"],
-            slider_values["station_density"],
-        )
-        chunk_cache[(cx, cy)] = chunk_data
-        chunk_surface_cache[(cx, cy, current_surface_zoom_key)] = build_chunk_surface(
-            chunk_data,
-            (cx, cy),
-            zoom,
-            visibility=component_visibility,
-        )
 
     def commit_staged_sliders_if_changed() -> None:
         changed = False
@@ -196,10 +191,17 @@ def main() -> None:
         if changed:
             reset_world_data()
 
+    _startup_log("resetting world data")
     reset_world_data()
+    _startup_log("entering frame loop")
 
     running = True
+    first_frame_logged = False
+    first_flip_logged = False
     while running:
+        if not first_frame_logged:
+            _startup_log("first frame begin")
+            first_frame_logged = True
         mouse_pos = pygame.mouse.get_pos()
         left_pressed = pygame.mouse.get_pressed(num_buttons=3)[0]
         zoomed_this_frame = False
@@ -486,7 +488,16 @@ def main() -> None:
                     screen.blit(small_font.render(text, True, (60, 65, 72)), (16, y))
                     y += 20
 
+            stage_timings = get_last_stage_timings_ms()
+            if stage_timings:
+                stage_text = "stages " + " ".join(f"{k}:{v:.0f}ms" for k, v in stage_timings.items())
+                screen.blit(small_font.render(stage_text, True, (60, 65, 72)), (16, y))
+                y += 20
+
         pygame.display.flip()
+        if not first_flip_logged:
+            _startup_log("first display flip complete")
+            first_flip_logged = True
         clock.tick(FPS)
 
     worker_pool.close()
